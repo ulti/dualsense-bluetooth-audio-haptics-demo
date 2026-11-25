@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DualSense Bluetooth Audio & Haptics Demo</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>DualSense Bluetooth Audio & Haptics Demo</h1>
+    </header>
+
+    <!-- Connection Section -->
+    <div class="card">
+      <div class="card-title">
+        <span>Connection</span>
+        <div id="connection-status" class="status-badge">
+          <div class="status-dot"></div>
+          <span id="status-text">Disconnected</span>
+        </div>
+      </div>
+      <div class="row" style="margin-bottom: 15px;">
+        <button id="connect-btn" class="btn btn-primary">Connect DualSense</button>
+      </div>
+    </div>
+
+    <!-- Audio-Driven HD Waveform Haptics Section -->
+    <div class="card" style="border-color: var(--haptic);">
+      <div class="card-title">
+        <span>Audio and Haptics</span>
+      </div>
+
+      <div class="row" style="margin-bottom: 15px;">
+        <button id="toggle-audio-btn" class="btn btn-success" disabled>▶ Start capture</button>
+        <div class="segmented-radio" role="radiogroup" aria-label="Opus frames per Bluetooth HID packet">
+          <button id="packet-frames-1-btn" class="segmented-option is-active" role="radio" aria-checked="true" title="1 frame per packet (10.7ms, combined state)">1 frame (10.7ms)</button>
+          <button id="packet-frames-2-btn" class="segmented-option" role="radio" aria-checked="false" title="2 frames per packet (21.3ms)">2 frames (21.3ms)</button>
+        </div>
+        <div class="jitter-widget" title="Audio report interval jitter">
+          <canvas id="jitter-canvas"></canvas>
+          <span id="jitter-stats" class="jitter-value">0.0ms</span>
+        </div>
+      </div>
+
+      <div class="row" style="margin-bottom: 15px;">
+        <button id="toggle-sound-btn" class="btn btn-haptic">😮 Sound</button>
+
+        <div class="control-group">
+          <span class="control-label">Volume: <span id="volume-val">80</span>%</span>
+          <input type="range" id="volume-slider" min="0" max="100" value="80">
+        </div>
+
+        <div class="segmented-radio" role="radiogroup" aria-label="Audio output target">
+          <button id="audio-target-speaker-btn" class="segmented-option is-active" role="radio" aria-checked="true">🔊 Speaker</button>
+          <button id="audio-target-headset-btn" class="segmented-option" role="radio" aria-checked="false">🎧 Headset</button>
+        </div>
+      </div>
+
+      <div class="row" style="margin-bottom: 15px;">
+        <button id="toggle-haptic-btn" class="btn btn-haptic">📳 Haptics</button>
+
+        <div class="control-group">
+          <span class="control-label">Intensity: <span id="haptic-amp-val">50</span>%</span>
+          <input type="range" id="haptic-amp-slider" min="0" max="100" step="5" value="50">
+        </div>
+
+        <div class="control-group">
+          <span class="control-label">Low pass: <span id="filter-frequency-val">150 Hz</span></span>
+          <div
+            class="filter-widget"
+            id="filter-widget"
+            role="slider"
+            tabindex="0"
+            aria-label="Low pass cutoff frequency"
+            aria-valuemin="20"
+            aria-valuemax="500"
+            aria-valuenow="150"
+            title="Drag the cutoff line left/right to adjust low-pass frequency (20 Hz – 500 Hz)"
+          >
+            <canvas id="filter-response-canvas"></canvas>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <span class="control-label">Q: <span id="filter-q-val">1</span></span>
+          <input type="range" id="filter-q-slider" min="-100" max="100" value="10">
+        </div>
+      </div>
+
+      <div class="row" style="margin-bottom: 15px;">
+        <button id="toggle-lights-btn" class="btn btn-haptic">🌕 Lights</button>
+
+        <div class="control-group">
+          <span class="control-label">Frame rate: <span id="light-frame-rate-val">20 Hz</span></span>
+          <input type="range" id="light-frame-rate-slider" min="1" max="51" step="1" value="20">
+        </div>
+      </div>
+
+      <div class="chart-container">
+        <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.75rem; color: var(--text-sub); margin-bottom: 8px; flex-wrap: wrap; gap: 8px;">
+          <span style="font-weight: 600; letter-spacing: 0.5px;">SPECTRUM &amp; PITCH WATERFALL OVERLAY</span>
+          <div style="display: flex; gap: 14px; align-items: center; font-size: 0.75rem; flex-wrap: wrap;">
+            <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
+              <input type="checkbox" id="toggle-fft-cb" checked>
+              <span style="color: #c084fc;">FFT</span>
+            </label>
+            <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
+              <input type="checkbox" id="toggle-swift-f0-cb" checked>
+              <span style="color: #a78bfa;">&#9633; SwiftF0</span>
+            </label>
+            <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
+              <input type="checkbox" id="toggle-harmonic-salience-cb">
+              <span style="color: #34d399;">&#9632; Harmonic Salience</span>
+            </label>
+            <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
+              <input type="checkbox" id="toggle-basic-pitch-cb">
+              <span style="color: #38bdf8;">&#9632; Basic-Pitch</span>
+            </label>
+            <span style="display: flex; align-items: center; gap: 6px;">
+              <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
+                <input type="checkbox" id="toggle-pitch-yin-cb">
+                <span style="color: #facc15;">&#9633; PitchYin</span>
+              </label>
+              <select id="pitch-yin-mode-select" style="font-size: 0.72rem; padding: 2px 6px;">
+                <option value="3-band" selected>3-Band</option>
+                <option value="single">Single-Band</option>
+                <option value="bass">Bass Only</option>
+                <option value="mid">Mid Only</option>
+                <option value="high">High Only</option>
+              </select>
+            </span>
+          </div>
+        </div>
+        <canvas id="spectral-canvas"></canvas>
+        <canvas id="piano-axis-canvas"></canvas>
+      </div>
+    </div>
+
+    <!-- Motion Inputs Section -->
+    <div class="card" style="border-color: var(--accent);">
+      <div class="card-title">
+        <span>Motion inputs</span>
+      </div>
+
+      <div class="orientation-canvas-wrap">
+        <canvas id="orientation-bg-canvas"></canvas>
+        <canvas id="orientation-canvas"></canvas>
+        <canvas id="orientation-hud-canvas"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="script.js"></script>
+</body>
+</html>

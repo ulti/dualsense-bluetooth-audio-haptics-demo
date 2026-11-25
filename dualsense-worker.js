@@ -1,0 +1,555 @@
+/**
+ * @fileoverview Dedicated Web Worker for DualSense Bluetooth WebHID transport and audio encoding.
+ *
+ * Responsibilities:
+ * - Owns the WebHID device handle in the worker thread
+ * - Parses incoming 0x31 input reports and emits updates for:
+ *   - Buttons, D-pad, analog sticks, triggers, and button down/up transitions
+ *   - 6-axis IMU motion (gyroscope & accelerometer)
+ *   - 2-point touchpad
+ *   - Battery/charging power state
+ *   - USB & headset/mic plugged state
+ * - Resamples 48 kHz stereo PCM to 45 kHz Opus frames via libopus-wasm
+ * - Packs 0x39 audio + HD haptics reports into a jitter-smoothing ring buffer
+ * - Paces output reports at ~21.33 ms while interleaving 0x32 state reports
+ *   (volume, speaker/headset routing, RGB lightbar, player LEDs, mute LED)
+ */
+
+import { createEncoder } from "libopus-wasm";
+import {
+  INPUT_REPORT_ID,
+  STATE_REPORT_ID,
+  SINGLE_AUDIO_REPORT_ID,
+  AUDIO_REPORT_ID,
+  SAMPLES_PER_OPUS_PACKET,
+  SINGLE_REPORT_LENGTH,
+  FULL_REPORT_LENGTH,
+  STATE_REPORT_LENGTH,
+  AUDIO_INTERVAL_MS,
+  isDualSenseBluetooth,
+  fillSonyCrc,
+  parseInputReport,
+  writeStateReport,
+  writeAudioReport,
+} from "./dualsense-protocol.js";
+
+const stateReportBuffer = new Uint8Array(STATE_REPORT_LENGTH);
+const stateReportPayload = stateReportBuffer.subarray(1);
+const resampleOutputBuffer = new Float32Array(SAMPLES_PER_OPUS_PACKET * 2);
+const frameA = resampleOutputBuffer.subarray(0, SAMPLES_PER_OPUS_PACKET);
+const frameB = resampleOutputBuffer.subarray(SAMPLES_PER_OPUS_PACKET, SAMPLES_PER_OPUS_PACKET * 2);
+
+// --- Ring Buffer for Timing Jitter Elimination ---
+const RING_CAPACITY = 8;
+const ringBuffers = Array.from({ length: RING_CAPACITY }, () => new Uint8Array(FULL_REPORT_LENGTH));
+const ringPayloads = ringBuffers.map((b) => b.subarray(1));
+const singleRingBuffers = ringBuffers.map((b) => b.subarray(0, SINGLE_REPORT_LENGTH));
+const singleRingPayloads = ringBuffers.map((b) => b.subarray(1, SINGLE_REPORT_LENGTH));
+let ringWriteIndex = 0;
+let ringReadIndex = 0;
+let ringCount = 0;
+
+let isAudioLoopRunning = false;
+let audioTimerHandle = null;
+let nextAudioSendTime = 0;
+let lastHeartbeatTimestamp = null;
+let silentChunkCount = 0;
+const SILENT_IDLE_THRESHOLD_CHUNKS = 12;
+
+function hasNonSilentSignal(buf, sampleCount) {
+  if (!buf || sampleCount <= 0) return false;
+  for (let i = 0; i < sampleCount; i += 4) {
+    const v = buf[i];
+    if (v > 0.0005 || v < -0.0005) return true;
+  }
+  return false;
+}
+
+let encoder = null;
+let encoderReady = false;
+let audioPort = null;
+let hidDevice = null;
+let inputState = null;
+
+let stateReportReady = false;
+let packetCounter = 0;
+let sequenceCounter = 0;
+let controls = {
+  isSoundEnabled: true,
+  isHapticsEnabled: true,
+  isLightsEnabled: true,
+  currentVolume: 80,
+  currentHaptics: 50,
+  currentLightsInterval: 1000 / 20,
+  currentTarget: 'speaker',
+  framesPerPacket: 1,
+  lights: { rgb: [0, 0, 0], playerLights: [0, 0, 0, 0, 0], muteLight: 0 },
+};
+
+const heartbeatInterval = 1000 / 30; // 30 Hz
+let lastMotionPostTimestamp = 0;
+const MOTION_POST_INTERVAL_MS = 16; // ~60 Hz UI update
+let motionBatch = [];
+let lastStateReportTimestamp = 0;
+let lastAudioReportTimestamp = null;
+
+const metrics = {
+  inputsReceived: 0,
+  audioReportsSent: 0,
+  stateReportsSent: 0,
+  pluggedUsbPower: false,
+  pluggedHeadphones: false,
+  deltas: [],
+  energy: [],
+};
+
+function getNextSequenceByte() {
+  const seqByte = (sequenceCounter << 4) & 0xFF;
+  sequenceCounter = (sequenceCounter + 1) & 0x0F;
+  return seqByte;
+}
+
+function resampleStereoLinear(input, inputFrames, output, outputFrames) {
+  const step = inputFrames / outputFrames;
+  for (let outputFrame = 0; outputFrame < outputFrames; outputFrame++) {
+    const sourcePosition = outputFrame * step;
+    const sourceFrame = Math.floor(sourcePosition);
+    const fraction = sourcePosition - sourceFrame;
+    const nextFrame = Math.min(sourceFrame + 1, inputFrames - 1);
+
+    const sourceOffset = sourceFrame * 2;
+    const nextOffset = nextFrame * 2;
+    const outputOffset = outputFrame * 2;
+
+    output[outputOffset] = input[sourceOffset] + (input[nextOffset] - input[sourceOffset]) * fraction;
+    output[outputOffset + 1] = input[sourceOffset + 1] + (input[nextOffset + 1] - input[sourceOffset + 1]) * fraction;
+  }
+}
+
+let latestFeedback = {
+  soundLevel: 0,
+  soundLeft: 0,
+  soundRight: 0,
+  audioTarget: 'speaker',
+  hapticLeft: 0,
+  hapticRight: 0,
+};
+
+function buildAudioReportIntoSlot(slotIndex, encodedA, encodedB, pcmFrame, inputFrames) {
+  const framesPerPacket = controls.framesPerPacket === 1 ? 1 : 2;
+  const report = framesPerPacket === 1 ? singleRingBuffers[slotIndex] : ringBuffers[slotIndex];
+  const lights = controls.isLightsEnabled
+    ? (controls.lights || { rgb: [0, 0, 0], playerLights: [0, 0, 0, 0, 0], muteLight: 0 })
+    : { rgb: [0, 0, 0], playerLights: [0, 0, 0, 0, 0], muteLight: 0 };
+  const { totalEnergy, totalEnergyL, totalEnergyR } = writeAudioReport(report, {
+    encodedA,
+    encodedB,
+    hapticPcm: pcmFrame,
+    hapticsEnabled: controls.isHapticsEnabled,
+    hapticGain: controls.currentHaptics,
+    target: controls.currentTarget,
+    framesPerPacket,
+    inputFrames,
+    volume: controls.currentVolume,
+    rgb: lights.rgb,
+    playerLights: lights.playerLights,
+    muteLight: lights.muteLight,
+  });
+  metrics.energy.push(totalEnergy);
+
+  let pcmRms = 0;
+  let pcmRmsL = 0;
+  let pcmRmsR = 0;
+  const sampleCount = inputFrames > 0 && pcmFrame ? Math.min(inputFrames * 2, pcmFrame.length) : (pcmFrame ? pcmFrame.length : 0);
+  if (pcmFrame && sampleCount > 1 && controls.isSoundEnabled && controls.currentVolume > 0) {
+    let sumSqL = 0;
+    let sumSqR = 0;
+    const step = 8;
+    let samples = 0;
+    for (let i = 0; i + 1 < sampleCount; i += step) {
+      const vl = pcmFrame[i];
+      const vr = pcmFrame[i + 1];
+      sumSqL += vl * vl;
+      sumSqR += vr * vr;
+      samples++;
+    }
+    const volScale = 2.5 * (controls.currentVolume / 100);
+    pcmRmsL = Math.min(1.0, Math.sqrt(sumSqL / (samples || 1)) * volScale);
+    pcmRmsR = Math.min(1.0, Math.sqrt(sumSqR / (samples || 1)) * volScale);
+    pcmRms = Math.min(1.0, Math.sqrt((sumSqL + sumSqR) / (2 * (samples || 1))) * volScale);
+  }
+
+  latestFeedback = {
+    soundLevel: pcmRms,
+    soundLeft: pcmRmsL,
+    soundRight: pcmRmsR,
+    audioTarget: controls.currentTarget,
+    hapticLeft: controls.isHapticsEnabled ? Math.min(1.0, Math.sqrt(totalEnergyL / 62) * 1.4) : 0,
+    hapticRight: controls.isHapticsEnabled ? Math.min(1.0, Math.sqrt(totalEnergyR / 62) * 1.4) : 0,
+  };
+}
+
+function startAudioSendLoop() {
+  if (isAudioLoopRunning) return;
+  isAudioLoopRunning = true;
+  nextAudioSendTime = performance.now();
+  scheduleAudioSendTick();
+}
+
+function stopAudioSendLoop() {
+  isAudioLoopRunning = false;
+  silentChunkCount = 0;
+  if (audioTimerHandle !== null) {
+    clearTimeout(audioTimerHandle);
+    audioTimerHandle = null;
+  }
+  ringCount = 0;
+  ringReadIndex = 0;
+  ringWriteIndex = 0;
+  lastAudioReportTimestamp = null;
+  latestFeedback = {
+    soundLevel: 0,
+    soundLeft: 0,
+    soundRight: 0,
+    audioTarget: controls.currentTarget,
+    hapticLeft: 0,
+    hapticRight: 0,
+  };
+}
+
+function scheduleAudioSendTick() {
+  if (!isAudioLoopRunning) return;
+  const now = performance.now();
+  const intervalMs = controls.framesPerPacket === 1 ? AUDIO_INTERVAL_MS * 0.5 : AUDIO_INTERVAL_MS;
+  nextAudioSendTime = Math.max(now, nextAudioSendTime + intervalMs);
+  const delay = nextAudioSendTime - now;
+  audioTimerHandle = setTimeout(sendAudioReportTick, delay);
+}
+
+function maybePostHeartbeat(now = Date.now()) {
+  if (!lastHeartbeatTimestamp || now - lastHeartbeatTimestamp > heartbeatInterval) {
+    self.postMessage({ status: 'heartbeat', metrics });
+    lastHeartbeatTimestamp = now;
+    metrics.deltas = [];
+    metrics.energy = [];
+  }
+}
+
+function buildStateReport() {
+  const lights = controls.isLightsEnabled
+    ? (controls.lights || { rgb: [0, 0, 0], playerLights: [0, 0, 0, 0, 0], muteLight: 0 })
+    : { rgb: [0, 0, 0], playerLights: [0, 0, 0, 0, 0], muteLight: 0 };
+
+  writeStateReport(stateReportBuffer, getNextSequenceByte(), {
+    volume: controls.currentVolume,
+    target: controls.currentTarget,
+    rgb: lights.rgb,
+    playerLights: lights.playerLights,
+    muteLight: lights.muteLight,
+  });
+
+  stateReportReady = true;
+  lastStateReportTimestamp = Date.now();
+}
+
+async function sendStateReport() {
+  if (!stateReportReady || !hidDevice || !hidDevice.opened) return;
+  stateReportReady = false;
+  try {
+    await hidDevice.sendReport(STATE_REPORT_ID, stateReportPayload);
+    ++metrics.stateReportsSent;
+  } catch (err) {
+    console.log('Send state report error:', err);
+  }
+}
+
+async function sendAudioReportTick() {
+  if (!isAudioLoopRunning) return;
+
+  let sentCombinedState = false;
+  if (hidDevice && hidDevice.opened && ringCount > 0) {
+    const slot = ringReadIndex;
+    ringReadIndex = (ringReadIndex + 1) % RING_CAPACITY;
+    ringCount--;
+
+    const isSingle = ringBuffers[slot][0] === SINGLE_AUDIO_REPORT_ID;
+    const report = isSingle ? singleRingBuffers[slot] : ringBuffers[slot];
+    const payload = isSingle ? singleRingPayloads[slot] : ringPayloads[slot];
+    const reportId = isSingle ? SINGLE_AUDIO_REPORT_ID : AUDIO_REPORT_ID;
+
+    report[1] = getNextSequenceByte();
+    packetCounter = (packetCounter + (isSingle ? 1 : 2)) & 0xFF;
+    report[isSingle ? 10 : 9] = packetCounter;
+    fillSonyCrc(report);
+
+    const now = performance.now();
+    try {
+      await hidDevice.sendReport(reportId, payload);
+      if (lastAudioReportTimestamp) {
+        metrics.deltas.push(now - lastAudioReportTimestamp);
+      }
+      lastAudioReportTimestamp = now;
+      ++metrics.audioReportsSent;
+      if (isSingle) {
+        sentCombinedState = true;
+        stateReportReady = false;
+        lastStateReportTimestamp = Date.now();
+      }
+    } catch (err) {
+      console.log('Send audio report error:', err);
+    }
+  }
+
+  const now = Date.now();
+  if (!sentCombinedState) {
+    if (!stateReportReady && now - lastStateReportTimestamp > controls.currentLightsInterval) {
+      buildStateReport();
+    }
+
+    if (stateReportReady && hidDevice && hidDevice.opened) {
+      await sendStateReport();
+    }
+  }
+
+  maybePostHeartbeat(now);
+  scheduleAudioSendTick();
+}
+
+function onInputReport(event) {
+  if (!encoderReady) return;
+
+  const { reportId, data } = event;
+  if (reportId !== INPUT_REPORT_ID) return;
+
+  ++metrics.inputsReceived;
+  const parsed = parseInputReport(data);
+  motionBatch.push(parsed.motion);
+
+  const now = performance.now();
+  if (now - lastMotionPostTimestamp >= MOTION_POST_INTERVAL_MS) {
+    lastMotionPostTimestamp = now;
+    const batchToPost = motionBatch;
+    motionBatch = [];
+    self.postMessage({
+      status: 'motion',
+      motion: parsed.motion,
+      motionBatch: batchToPost,
+      axes: parsed.axes,
+      buttons: parsed.buttons,
+      touches: parsed.touches,
+      plugged: {
+        usb: parsed.plugged.usb,
+        headset: parsed.plugged.headset,
+      },
+      feedback: isAudioLoopRunning
+        ? latestFeedback
+        : {
+            soundLevel: 0,
+            soundLeft: 0,
+            soundRight: 0,
+            audioTarget: controls.currentTarget,
+            hapticLeft: 0,
+            hapticRight: 0,
+          },
+    });
+  }
+
+  const oldState = inputState;
+  for (const key of Object.keys(parsed.buttons)) {
+    const down = (!oldState || !oldState.buttons[key]) && parsed.buttons[key];
+    const up = oldState && oldState.buttons[key] && !parsed.buttons[key];
+    if (down) {
+      self.postMessage({ status: 'keydown', key });
+    } else if (up) {
+      self.postMessage({ status: 'keyup', key });
+    }
+  }
+
+  inputState = parsed;
+
+  if (
+    !oldState ||
+    oldState.power.powerPercent != parsed.power.powerPercent ||
+    oldState.power.powerState != parsed.power.powerState
+  ) {
+    const { batteryPercent, charging, full, error, abnormalVoltage, abnormalTemperature, plugged } = parsed.power;
+    self.postMessage({
+      status: 'power',
+      batteryText: `${batteryPercent}%${charging ? '🔌' : ''}${full ? ' (full)' : ''}`,
+      percent: batteryPercent,
+      plugged,
+      charging,
+      full,
+      error,
+      abnormalVoltage,
+      abnormalTemperature,
+    });
+  }
+
+  metrics.pluggedUsbPower = parsed.plugged.pluggedUsbPower;
+  metrics.pluggedHeadphones = parsed.plugged.pluggedHeadphones;
+
+  if (!oldState || oldState.plugged.pluggedHeadphones != parsed.plugged.pluggedHeadphones) {
+    controls.currentTarget = parsed.plugged.pluggedHeadphones ? 'headset' : 'speaker';
+    self.postMessage({ status: 'headset', plugged: parsed.plugged.pluggedHeadphones });
+  }
+
+  if (!isAudioLoopRunning) {
+    maybePostHeartbeat();
+  }
+}
+
+self.onmessage = async (e) => {
+  const { action } = e.data;
+
+  if (action === 'init-opus') {
+    try {
+      encoder = await createEncoder(e.data.config);
+      self.postMessage({ status: 'ready' });
+      encoderReady = true;
+    } catch (err) {
+      self.postMessage({ status: 'error', message: err.message });
+    }
+    return;
+  }
+
+  if (action === 'init-hid') {
+    let ok = false;
+    try {
+      const devices = (await navigator.hid.getDevices()).filter(isDualSenseBluetooth);
+      if (devices.length > 0) {
+        const device = devices[0];
+        if (!device.opened) {
+          await device.open();
+        }
+        try {
+          await device.receiveFeatureReport(0x05);
+        } catch (err) {}
+        if (hidDevice) {
+          hidDevice.removeEventListener('inputreport', onInputReport);
+        }
+        hidDevice = device;
+        hidDevice.addEventListener('inputreport', onInputReport);
+        ok = true;
+      }
+    } catch (err) {
+      console.log('init-hid error:', err);
+    } finally {
+      self.postMessage({ status: 'hid-ready', ok });
+    }
+    return;
+  }
+
+  if (action === 'disconnect-hid') {
+    stopAudioSendLoop();
+    if (hidDevice) {
+      hidDevice.removeEventListener('inputreport', onInputReport);
+      if (hidDevice.opened) {
+        try {
+          await hidDevice.close();
+        } catch (err) {}
+      }
+      hidDevice = null;
+    }
+    inputState = null;
+    stateReportReady = false;
+    motionBatch = [];
+    self.postMessage({ status: 'hid-disconnected' });
+    return;
+  }
+
+  if (action === 'init-audio-port') {
+    if (e.data.controls) {
+      controls = { ...controls, ...e.data.controls };
+    }
+    audioPort = e.data.port;
+
+    audioPort.onmessage = (event) => {
+      const { pcm, hapticPcm, frames } = event.data;
+
+      try {
+        if (!encoder || !hidDevice || !hidDevice.opened) return;
+
+        const inputFrames = frames || (pcm.length / 2);
+        const sampleCount = inputFrames * 2;
+        const hasAudio = hasNonSilentSignal(pcm, sampleCount);
+        const hasHaptics = hasNonSilentSignal(hapticPcm, sampleCount);
+
+        if (!hasAudio && !hasHaptics) {
+          silentChunkCount++;
+          if (silentChunkCount >= SILENT_IDLE_THRESHOLD_CHUNKS) {
+            if (isAudioLoopRunning && ringCount === 0) {
+              stopAudioSendLoop();
+            }
+            return;
+          }
+        } else {
+          silentChunkCount = 0;
+        }
+
+        const isSingleFrame = inputFrames <= 512;
+        let encodedA;
+        let encodedB = null;
+        if (isSingleFrame) {
+          resampleStereoLinear(pcm, inputFrames, frameA, SAMPLES_PER_OPUS_PACKET / 2);
+          encodedA = encoder.encodeFloat(frameA);
+        } else {
+          resampleStereoLinear(pcm, inputFrames, resampleOutputBuffer, SAMPLES_PER_OPUS_PACKET);
+          encodedA = encoder.encodeFloat(frameA);
+          encodedB = encoder.encodeFloat(frameB);
+        }
+
+        if (ringCount < RING_CAPACITY) {
+          buildAudioReportIntoSlot(ringWriteIndex, encodedA, encodedB, hapticPcm, inputFrames);
+          ringWriteIndex = (ringWriteIndex + 1) % RING_CAPACITY;
+          ringCount++;
+        } else {
+          buildAudioReportIntoSlot(ringWriteIndex, encodedA, encodedB, hapticPcm, inputFrames);
+          ringWriteIndex = (ringWriteIndex + 1) % RING_CAPACITY;
+          ringReadIndex = (ringReadIndex + 1) % RING_CAPACITY;
+        }
+
+        if (!isAudioLoopRunning && ringCount >= 1) {
+          startAudioSendLoop();
+        }
+      } catch (err) {
+        console.log(err);
+      } finally {
+        const buffers = [];
+        if (pcm && pcm.buffer) buffers.push(pcm.buffer);
+        if (hapticPcm && hapticPcm.buffer) buffers.push(hapticPcm.buffer);
+        if (buffers.length > 0) {
+          audioPort.postMessage({ action: 'recycle-buffers', buffers }, buffers);
+        }
+      }
+    };
+    return;
+  }
+
+  if (action === 'stop-audio-stream') {
+    stopAudioSendLoop();
+    return;
+  }
+
+  if (action === 'set-frames-per-packet') {
+    controls.framesPerPacket = e.data.framesPerPacket === 1 ? 1 : 2;
+    ringCount = 0;
+    ringReadIndex = 0;
+    ringWriteIndex = 0;
+    lastAudioReportTimestamp = null;
+    return;
+  }
+
+  if (action === 'send-state-report') {
+    if (e.data.controls) {
+      controls = { ...controls, ...e.data.controls };
+    }
+    if (!hidDevice || !hidDevice.opened) {
+      return;
+    }
+    buildStateReport();
+    if (!isAudioLoopRunning) {
+      await sendStateReport();
+    }
+  }
+};
