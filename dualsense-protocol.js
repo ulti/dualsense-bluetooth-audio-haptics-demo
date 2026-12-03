@@ -72,6 +72,81 @@ const GYRO_SCALE_DEG = 1 / 16.384;
 const GYRO_SCALE_RAD = (Math.PI / 180) / 16.384;
 const ACCEL_SCALE_G = 1 / 8192;
 const ACCEL_SCALE_MPS2 = 9.80665 / 8192;
+const DEG_TO_RAD = Math.PI / 180;
+const GRAVITY_MPS2 = 9.80665;
+
+/**
+ * Parse a DualSense Bluetooth 0x05 IMU factory calibration feature report DataView.
+ * Supports both 41-byte (with leading 0x05 report ID) and 40-byte (stripped ID) views.
+ * Returns per-axis bias and scale factors, or null if the report is malformed/out-of-range.
+ */
+export function parseCalibrationReport(data) {
+  if (!data || data.byteLength < 34) return null;
+
+  const hasReportId = data.byteLength >= 41 && data.getUint8(0) === 0x05;
+  const base = hasReportId ? 1 : 0;
+  if (data.byteLength < base + 34) return null;
+
+  const i16 = (offset) => data.getInt16(base + offset, true);
+
+  const gyroPitchBias = i16(0);
+  const gyroYawBias = i16(2);
+  const gyroRollBias = i16(4);
+  const gyroPitchPlus = i16(6);
+  const gyroPitchMinus = i16(8);
+  const gyroYawPlus = i16(10);
+  const gyroYawMinus = i16(12);
+  const gyroRollPlus = i16(14);
+  const gyroRollMinus = i16(16);
+  const gyroSpeedPlus = i16(18);
+  const gyroSpeedMinus = i16(20);
+
+  const accXPlus = i16(22);
+  const accXMinus = i16(24);
+  const accYPlus = i16(26);
+  const accYMinus = i16(28);
+  const accZPlus = i16(30);
+  const accZMinus = i16(32);
+
+  const speed2x = gyroSpeedPlus + gyroSpeedMinus;
+  const makeGyroAxis = (bias, plus, minus) => {
+    const denom = Math.abs(plus - bias) + Math.abs(minus - bias);
+    if (speed2x <= 0 || denom <= 0 || Math.abs(bias) > 4000) {
+      return { bias: 0, scaleDeg: GYRO_SCALE_DEG, scaleRad: GYRO_SCALE_RAD };
+    }
+    const scaleDeg = speed2x / denom;
+    if (scaleDeg < 0.02 || scaleDeg > 0.2) {
+      return { bias: 0, scaleDeg: GYRO_SCALE_DEG, scaleRad: GYRO_SCALE_RAD };
+    }
+    return { bias, scaleDeg, scaleRad: scaleDeg * DEG_TO_RAD };
+  };
+
+  const makeAccelAxis = (plus, minus) => {
+    const range2g = plus - minus;
+    if (range2g <= 0) {
+      return { bias: 0, scaleG: ACCEL_SCALE_G, scaleMps2: ACCEL_SCALE_MPS2 };
+    }
+    const bias = (plus + minus) * 0.5;
+    const scaleG = 2 / range2g;
+    if (Math.abs(bias) > 4000 || scaleG < ACCEL_SCALE_G * 0.5 || scaleG > ACCEL_SCALE_G * 2.0) {
+      return { bias: 0, scaleG: ACCEL_SCALE_G, scaleMps2: ACCEL_SCALE_MPS2 };
+    }
+    return { bias, scaleG, scaleMps2: scaleG * GRAVITY_MPS2 };
+  };
+
+  return {
+    gyro: {
+      x: makeGyroAxis(gyroPitchBias, gyroPitchPlus, gyroPitchMinus),
+      y: makeGyroAxis(gyroYawBias, gyroYawPlus, gyroYawMinus),
+      z: makeGyroAxis(gyroRollBias, gyroRollPlus, gyroRollMinus),
+    },
+    accel: {
+      x: makeAccelAxis(accXPlus, accXMinus),
+      y: makeAccelAxis(accYPlus, accYMinus),
+      z: makeAccelAxis(accZPlus, accZMinus),
+    },
+  };
+}
 
 function parseTouchPoint(data, offset) {
   const contact = data.getUint8(offset);
@@ -87,8 +162,10 @@ function parseTouchPoint(data, offset) {
 
 /**
  * Parse a DualSense Bluetooth 0x31 input report DataView.
+ * @param {DataView} data
+ * @param {ReturnType<typeof parseCalibrationReport>} [calibration=null]
  */
-export function parseInputReport(data) {
+export function parseInputReport(data, calibration = null) {
   const byte0 = data.getUint8(0);
   const hasHid = (byte0 >> 0) & 0x01;
   const hasMic = (byte0 >> 1) & 0x01;
@@ -135,32 +212,46 @@ export function parseInputReport(data) {
   const rawAccelZ = data.getInt16(26, true);
   const sensorTimestamp = data.getUint32(28, true);
 
+  const gxCal = calibration ? calibration.gyro.x : null;
+  const gyCal = calibration ? calibration.gyro.y : null;
+  const gzCal = calibration ? calibration.gyro.z : null;
+  const axCal = calibration ? calibration.accel.x : null;
+  const ayCal = calibration ? calibration.accel.y : null;
+  const azCal = calibration ? calibration.accel.z : null;
+
+  const calGyroX = gxCal ? rawGyroX - gxCal.bias : rawGyroX;
+  const calGyroY = gyCal ? rawGyroY - gyCal.bias : rawGyroY;
+  const calGyroZ = gzCal ? rawGyroZ - gzCal.bias : rawGyroZ;
+  const calAccelX = axCal ? rawAccelX - axCal.bias : rawAccelX;
+  const calAccelY = ayCal ? rawAccelY - ayCal.bias : rawAccelY;
+  const calAccelZ = azCal ? rawAccelZ - azCal.bias : rawAccelZ;
+
   const motion = {
     timestamp: sensorTimestamp,
     gyro: {
       raw: { x: rawGyroX, y: rawGyroY, z: rawGyroZ },
       deg: {
-        x: rawGyroX * GYRO_SCALE_DEG,
-        y: rawGyroY * GYRO_SCALE_DEG,
-        z: rawGyroZ * GYRO_SCALE_DEG,
+        x: calGyroX * (gxCal ? gxCal.scaleDeg : GYRO_SCALE_DEG),
+        y: calGyroY * (gyCal ? gyCal.scaleDeg : GYRO_SCALE_DEG),
+        z: calGyroZ * (gzCal ? gzCal.scaleDeg : GYRO_SCALE_DEG),
       },
       rad: {
-        x: rawGyroX * GYRO_SCALE_RAD,
-        y: rawGyroY * GYRO_SCALE_RAD,
-        z: rawGyroZ * GYRO_SCALE_RAD,
+        x: calGyroX * (gxCal ? gxCal.scaleRad : GYRO_SCALE_RAD),
+        y: calGyroY * (gyCal ? gyCal.scaleRad : GYRO_SCALE_RAD),
+        z: calGyroZ * (gzCal ? gzCal.scaleRad : GYRO_SCALE_RAD),
       },
     },
     accel: {
       raw: { x: rawAccelX, y: rawAccelY, z: rawAccelZ },
       g: {
-        x: rawAccelX * ACCEL_SCALE_G,
-        y: rawAccelY * ACCEL_SCALE_G,
-        z: rawAccelZ * ACCEL_SCALE_G,
+        x: calAccelX * (axCal ? axCal.scaleG : ACCEL_SCALE_G),
+        y: calAccelY * (ayCal ? ayCal.scaleG : ACCEL_SCALE_G),
+        z: calAccelZ * (azCal ? azCal.scaleG : ACCEL_SCALE_G),
       },
       mps2: {
-        x: rawAccelX * ACCEL_SCALE_MPS2,
-        y: rawAccelY * ACCEL_SCALE_MPS2,
-        z: rawAccelZ * ACCEL_SCALE_MPS2,
+        x: calAccelX * (axCal ? axCal.scaleMps2 : ACCEL_SCALE_MPS2),
+        y: calAccelY * (ayCal ? ayCal.scaleMps2 : ACCEL_SCALE_MPS2),
+        z: calAccelZ * (azCal ? azCal.scaleMps2 : ACCEL_SCALE_MPS2),
       },
     },
   };
@@ -273,88 +364,72 @@ export function writeStateReport(report, sequenceByte, stateOptions = {}) {
 }
 
 /**
- * Fill the two 62-byte HD haptic waveform blocks inside a 0x39 audio report buffer.
+ * Fill the HD haptic waveform TLV block inside a 0x36 (1-frame, 32 pairs at [78..141])
+ * or 0x39 (2-frame, 64 pairs at [12..139]) audio report buffer.
  */
 export function fillHapticBlocks(report, pcmFrame, { enabled = true, gain = 50, framesPerPacket = 2, inputFrames = 0 } = {}) {
   const isSingle = framesPerPacket === 1;
-  const block1Header = isSingle ? 76 : 10;
-  const block1Data = isSingle ? 78 : 12;
-  const pairsPerBlock = isSingle ? 32 : 31;
-  const block1End = block1Data + pairsPerBlock * 2;
+  const blockHeader = isSingle ? 76 : 10;
+  const blockData = isSingle ? 78 : 12;
+  const totalHapticPairs = isSingle ? 32 : 64;
+  const blockEnd = blockData + totalHapticPairs * 2;
+  const activeTag = isSingle ? 0x92 : (enabled ? 0xD2 : 0xD0);
+  const silentTag = isSingle ? 0x92 : 0xD0;
 
   if (!pcmFrame) {
-    report[block1Header] = isSingle ? 0x92 : 0xD0;
-    report[block1Header + 1] = 64;
-    report.fill(0, block1Data, block1End);
-    if (!isSingle) {
-      report[74] = 0xD0;
-      report[75] = 64;
-      report.fill(0, 76, 138);
-    }
+    report[blockHeader] = silentTag;
+    report[blockHeader + 1] = 64;
+    report.fill(0, blockData, blockEnd);
     return { totalEnergy: 0, totalEnergyL: 0, totalEnergyR: 0 };
   }
 
   const totalInputFrames = inputFrames > 0 ? Math.min(inputFrames, pcmFrame.length / 2) : (pcmFrame.length / 2);
-  const totalHapticPairs = isSingle ? 32 : 62;
   const windowSize = totalInputFrames / totalHapticPairs;
   const scale = 4.0 * (gain / 100);
 
-  function populateBlock(blockHeaderOffset, dataHeaderOffset, startIndex, pairCount) {
-    report[blockHeaderOffset] = isSingle ? 0x92 : (enabled ? 0xD2 : 0xD0);
-    report[blockHeaderOffset + 1] = 64;
+  report[blockHeader] = activeTag;
+  report[blockHeader + 1] = 64;
 
-    let energyL = 0;
-    let energyR = 0;
-    for (let i = 0; i < pairCount; i++) {
-      const pairIndex = startIndex + i;
-      const windowStart = Math.floor(pairIndex * windowSize);
-      const windowEnd = Math.min(Math.floor((pairIndex + 1) * windowSize), totalInputFrames);
+  let totalEnergyL = 0;
+  let totalEnergyR = 0;
+  for (let i = 0; i < totalHapticPairs; i++) {
+    const windowStart = Math.floor(i * windowSize);
+    const windowEnd = Math.min(Math.floor((i + 1) * windowSize), totalInputFrames);
 
-      let peakLeft = 0;
-      let peakRight = 0;
-      for (let f = windowStart; f < windowEnd; f++) {
-        const lVal = pcmFrame[f * 2];
-        const rVal = pcmFrame[f * 2 + 1];
-        if (Math.abs(lVal) > Math.abs(peakLeft)) peakLeft = lVal;
-        if (Math.abs(rVal) > Math.abs(peakRight)) peakRight = rVal;
-      }
-
-      peakLeft *= scale;
-      peakRight *= scale;
-
-      if (Math.abs(peakLeft) < 0.005) peakLeft = 0;
-      if (Math.abs(peakRight) < 0.005) peakRight = 0;
-      peakLeft = Math.max(-1.0, Math.min(1.0, peakLeft));
-      peakRight = Math.max(-1.0, Math.min(1.0, peakRight));
-
-      energyL += peakLeft * peakLeft;
-      energyR += peakRight * peakRight;
-      if (enabled) {
-        report[dataHeaderOffset + i * 2] = Math.round(peakLeft * 127.0) & 0xFF;
-        report[dataHeaderOffset + i * 2 + 1] = Math.round(peakRight * 127.0) & 0xFF;
-      } else {
-        report[dataHeaderOffset + i * 2] = 0x00;
-        report[dataHeaderOffset + i * 2 + 1] = 0x00;
-      }
+    let peakLeft = 0;
+    let peakRight = 0;
+    for (let f = windowStart; f < windowEnd; f++) {
+      const lVal = pcmFrame[f * 2];
+      const rVal = pcmFrame[f * 2 + 1];
+      if (Math.abs(lVal) > Math.abs(peakLeft)) peakLeft = lVal;
+      if (Math.abs(rVal) > Math.abs(peakRight)) peakRight = rVal;
     }
-    return { energyL, energyR };
+
+    peakLeft *= scale;
+    peakRight *= scale;
+
+    if (Math.abs(peakLeft) < 0.005) peakLeft = 0;
+    if (Math.abs(peakRight) < 0.005) peakRight = 0;
+    peakLeft = Math.max(-1.0, Math.min(1.0, peakLeft));
+    peakRight = Math.max(-1.0, Math.min(1.0, peakRight));
+
+    totalEnergyL += peakLeft * peakLeft;
+    totalEnergyR += peakRight * peakRight;
+    if (enabled) {
+      report[blockData + i * 2] = Math.round(peakLeft * 127.0) & 0xFF;
+      report[blockData + i * 2 + 1] = Math.round(peakRight * 127.0) & 0xFF;
+    } else {
+      report[blockData + i * 2] = 0x00;
+      report[blockData + i * 2 + 1] = 0x00;
+    }
   }
 
-  const b1 = populateBlock(block1Header, block1Data, 0, pairsPerBlock);
-  const b2 = isSingle ? { energyL: 0, energyR: 0 } : populateBlock(74, 76, 31, 31);
-  const totalEnergyL = b1.energyL + b2.energyL;
-  const totalEnergyR = b1.energyR + b2.energyR;
   const totalEnergy = totalEnergyL + totalEnergyR;
 
   if (totalEnergy < 0.0001) {
-    report[block1Header] = isSingle ? 0x92 : 0xD0;
-    report[block1Header + 1] = 64;
-    report.fill(0, block1Data, block1End);
-    if (!isSingle) {
-      report[74] = 0xD0;
-      report[75] = 64;
-      report.fill(0, 76, 138);
-    }
+    report[blockHeader] = silentTag;
+    report[blockHeader + 1] = 64;
+    report.fill(0, blockData, blockEnd);
   }
 
   return { totalEnergy, totalEnergyL, totalEnergyR };

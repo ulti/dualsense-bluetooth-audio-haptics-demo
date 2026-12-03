@@ -9,27 +9,27 @@
 
 const PRESETS = {
   click: {
-    haptic: { durationSec: 0.022, freqStart: 165, freqEnd: 115, gain: 2.2, decay: 18 },
+    haptic: { durationSec: 0.022, freqStart: 165, freqEnd: 115, gain: 0.85, decay: 10 },
     audio: { durationSec: 0.045, freqStart: 1800, freqEnd: 1450, gain: 0.55, decay: 7 },
   },
   tick: {
-    haptic: { durationSec: 0.012, freqStart: 210, freqEnd: 170, gain: 1.4, decay: 26 },
+    haptic: { durationSec: 0.012, freqStart: 210, freqEnd: 170, gain: 0.55, decay: 12 },
     audio: { durationSec: 0.022, freqStart: 2200, freqEnd: 1950, gain: 0.35, decay: 10 },
   },
   hover: {
-    haptic: { durationSec: 0.009, freqStart: 240, freqEnd: 200, gain: 0.8, decay: 30 },
+    haptic: { durationSec: 0.009, freqStart: 240, freqEnd: 200, gain: 0.32, decay: 14 },
     audio: { durationSec: 0.016, freqStart: 2600, freqEnd: 2400, gain: 0.18, decay: 12 },
   },
   select: {
-    haptic: { durationSec: 0.024, freqStart: 135, freqEnd: 190, gain: 1.9, decay: 16 },
+    haptic: { durationSec: 0.024, freqStart: 135, freqEnd: 190, gain: 0.80, decay: 9 },
     audio: { durationSec: 0.048, freqStart: 1500, freqEnd: 2100, gain: 0.50, decay: 7 },
   },
   toggleOn: {
-    haptic: { durationSec: 0.028, freqStart: 120, freqEnd: 195, gain: 2.0, decay: 14 },
+    haptic: { durationSec: 0.028, freqStart: 120, freqEnd: 195, gain: 0.85, decay: 8 },
     audio: { durationSec: 0.055, freqStart: 1400, freqEnd: 2200, gain: 0.50, decay: 6 },
   },
   toggleOff: {
-    haptic: { durationSec: 0.026, freqStart: 175, freqEnd: 95, gain: 1.8, decay: 16 },
+    haptic: { durationSec: 0.026, freqStart: 175, freqEnd: 95, gain: 0.75, decay: 9 },
     audio: { durationSec: 0.050, freqStart: 1900, freqEnd: 1200, gain: 0.45, decay: 7 },
   },
 };
@@ -63,13 +63,23 @@ export class DualSenseHapticsPolyfill {
     const chL = buffer.getChannelData(0);
     const chR = buffer.getChannelData(1);
 
+    const attackSamples = Math.max(1, sampleRate * 0.0005);
+    let maxEnv = 0;
+    for (let i = 0; i < length; i++) {
+      const t = i / length;
+      const attack = Math.min(1, i / attackSamples);
+      const env = attack * Math.exp(-decay * t);
+      if (env > maxEnv) maxEnv = env;
+    }
+    const envNorm = maxEnv > 0 ? 1 / maxEnv : 1;
+
     let phase = 0;
     for (let i = 0; i < length; i++) {
       const t = i / length;
       const freq = freqStart + (freqEnd - freqStart) * t;
       phase += (2 * Math.PI * freq) / sampleRate;
-      const attack = Math.min(1, i / Math.max(1, sampleRate * 0.002));
-      const env = attack * Math.exp(-decay * t);
+      const attack = Math.min(1, i / attackSamples);
+      const env = attack * Math.exp(-decay * t) * envNorm;
       const sample = Math.sin(phase) * gain * env;
       chL[i] = sample;
       chR[i] = sample;

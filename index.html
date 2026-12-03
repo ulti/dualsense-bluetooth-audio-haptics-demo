@@ -23,6 +23,8 @@
       </div>
       <div class="row" style="margin-bottom: 15px;">
         <button id="connect-btn" class="btn btn-primary">Connect DualSense</button>
+        <button id="toggle-notifications-btn" class="btn btn-secondary" type="button" aria-pressed="false" title="Notify when DualSense connects or disconnects in the background">🔕 Alerts</button>
+        <button id="toggle-perf-hud-btn" class="btn btn-secondary perf-toggle-btn" type="button" aria-pressed="false" title="Toggle live performance HUD" style="margin-left: auto;">📊 Perf HUD</button>
       </div>
     </div>
 
@@ -106,6 +108,17 @@
               <input type="checkbox" id="toggle-fft-cb" checked>
               <span style="color: #c084fc;">FFT</span>
             </label>
+            <span style="display: flex; align-items: center; gap: 6px;">
+              <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
+                <input type="checkbox" id="toggle-beats-cb" checked>
+                <span style="color: #fb923c;">&#9644; Beats &amp; BPM</span>
+              </label>
+              <select id="beat-mode-select" style="font-size: 0.72rem; padding: 2px 6px;">
+                <option value="superflux" selected>SuperFlux + PLL</option>
+                <option value="essentia">Essentia.js</option>
+                <option value="tcn">Beat This! (ONNX)</option>
+              </select>
+            </span>
             <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
               <input type="checkbox" id="toggle-swift-f0-cb" checked>
               <span style="color: #a78bfa;">&#9633; SwiftF0</span>
@@ -134,7 +147,7 @@
           </div>
         </div>
         <canvas id="spectral-canvas"></canvas>
-        <canvas id="piano-axis-canvas"></canvas>
+        <canvas id="piano-axis-canvas" data-pointer-interactive="true"></canvas>
       </div>
     </div>
 

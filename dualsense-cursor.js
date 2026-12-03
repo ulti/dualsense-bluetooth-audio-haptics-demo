@@ -32,6 +32,7 @@ export class DualSenseCursor {
    * @param {number} [options.stickDeadzone=0.14] - Normalized radial stick deadzone.
    * @param {number} [options.touchSensitivity=0.85] - Relative touchpad movement multiplier.
    * @param {number} [options.touchScrollSensitivity=1.1] - Two-finger touchpad scroll multiplier.
+   * @param {boolean} [options.requireFocus=true] - Only process gamepad input when the tab is visible and focused.
    */
   constructor({
     haptics = null,
@@ -40,6 +41,7 @@ export class DualSenseCursor {
     stickDeadzone = 0.14,
     touchSensitivity = 0.85,
     touchScrollSensitivity = 1.1,
+    requireFocus = true,
   } = {}) {
     this.haptics = haptics;
     this.stickSpeed = stickSpeed;
@@ -47,6 +49,7 @@ export class DualSenseCursor {
     this.stickDeadzone = stickDeadzone;
     this.touchSensitivity = touchSensitivity;
     this.touchScrollSensitivity = touchScrollSensitivity;
+    this.requireFocus = requireFocus;
 
     this.x = typeof window !== 'undefined' ? window.innerWidth * 0.5 : 0;
     this.y = typeof window !== 'undefined' ? window.innerHeight * 0.5 : 0;
@@ -72,6 +75,7 @@ export class DualSenseCursor {
     this._hoveredEl = null;
     this._lastHoverHapticAt = 0;
     this._prevDpadDir = 0;
+    this._prevDpadY = 0;
     this._dpadHoldStartAt = 0;
     this._dpadLastRepeatAt = 0;
 
@@ -155,6 +159,11 @@ export class DualSenseCursor {
     this._onResize = () => {
       this._setPosition(this.x, this.y, this._visible);
     };
+    this._onFocusLost = () => {
+      if (!this._isTabFocused()) {
+        this._resetGamepadState();
+      }
+    };
 
     window.addEventListener('pointermove', this._onPointerMove, { passive: true });
     document.addEventListener('mouseleave', this._onMouseLeave);
@@ -162,6 +171,35 @@ export class DualSenseCursor {
     window.addEventListener('pointerup', this._onPointerUp, { passive: true });
     window.addEventListener('pointercancel', this._onPointerUp, { passive: true });
     window.addEventListener('resize', this._onResize, { passive: true });
+    window.addEventListener('blur', this._onFocusLost);
+    document.addEventListener('visibilitychange', this._onFocusLost);
+  }
+
+  _isTabFocused() {
+    if (!this.requireFocus) return true;
+    if (typeof document === 'undefined') return true;
+    return document.visibilityState === 'visible' && document.hasFocus();
+  }
+
+  _resetGamepadState() {
+    this._stickVx = 0;
+    this._stickVy = 0;
+    this._scrollVx = 0;
+    this._scrollVy = 0;
+    if (this._rafId !== null) {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = null;
+    }
+    this._lastTouchId = null;
+    this._twoFingerKey = null;
+    this._draggingRange = null;
+    if (this._draggingPointerTarget) {
+      this._dispatchPointerEvent(this._draggingPointerTarget, 'pointerup');
+      this._draggingPointerTarget = null;
+    }
+    this._el.classList.remove('ds-cursor--pressed');
+    this._prevDpadDir = 0;
+    this._prevDpadY = 0;
   }
 
   _setVisible(visible) {
@@ -190,6 +228,16 @@ export class DualSenseCursor {
     );
   }
 
+  /**
+   * Programmatically move the simulated cursor to viewport coordinates without
+   * emitting synthetic pointer events.
+   * @param {number} x
+   * @param {number} y
+   */
+  moveTo(x, y) {
+    this._setPosition(x, y, this._visible, true);
+  }
+
   _setPosition(x, y, show = true, fromMouse = false) {
     const maxX = Math.max(0, window.innerWidth - 1);
     const maxY = Math.max(0, window.innerHeight - 1);
@@ -213,15 +261,17 @@ export class DualSenseCursor {
       if (this._draggingPointerTarget) {
         this._dispatchPointerEvent(this._draggingPointerTarget, 'pointermove');
       } else {
-        const sliderHit =
-          interactable && interactable.getAttribute('role') === 'slider' ? hit : null;
-        if (this._lastPointerHit && this._lastPointerHit !== sliderHit) {
+        const isDirectPointerTarget =
+          (interactable && interactable.getAttribute('role') === 'slider') ||
+          (hit instanceof Element && hit.hasAttribute('data-pointer-interactive'));
+        const pointerHit = isDirectPointerTarget ? hit : null;
+        if (this._lastPointerHit && this._lastPointerHit !== pointerHit) {
           this._dispatchPointerEvent(this._lastPointerHit, 'pointerleave');
         }
-        if (sliderHit) {
-          this._dispatchPointerEvent(sliderHit, 'pointermove');
+        if (pointerHit) {
+          this._dispatchPointerEvent(pointerHit, 'pointermove');
         }
-        this._lastPointerHit = sliderHit;
+        this._lastPointerHit = pointerHit;
       }
     }
   }
@@ -277,6 +327,10 @@ export class DualSenseCursor {
     if (this._rafId !== null) return;
     this._lastFrameTime = performance.now();
     const tick = (now) => {
+      if (!this._isTabFocused()) {
+        this._resetGamepadState();
+        return;
+      }
       const dt = Math.min(0.05, Math.max(0, (now - this._lastFrameTime) / 1000));
       this._lastFrameTime = now;
       const hasCursor = this._stickVx !== 0 || this._stickVy !== 0;
@@ -301,6 +355,14 @@ export class DualSenseCursor {
    * @param {import('./dualsense-client.js').DualSenseInputDetail} input
    */
   updateInput({ axes, buttons, touches } = {}) {
+    if (!this._isTabFocused()) {
+      this._resetGamepadState();
+      if (buttons) {
+        this._prevClick = Boolean(buttons.buttonCross || buttons.buttonPad);
+      }
+      return;
+    }
+
     if (axes) {
       const nx = (axes.leftStickX - 128) / 127;
       const ny = (axes.leftStickY - 128) / 127;
@@ -386,6 +448,9 @@ export class DualSenseCursor {
           target.focus({ preventScroll: true });
           this._draggingPointerTarget = hit instanceof Element ? hit : target;
           this._dispatchPointerEvent(this._draggingPointerTarget, 'pointerdown');
+        } else if (hit instanceof Element && hit.hasAttribute('data-pointer-interactive')) {
+          this._draggingPointerTarget = hit;
+          this._dispatchPointerEvent(this._draggingPointerTarget, 'pointerdown');
         } else if (target instanceof HTMLElement) {
           target.focus({ preventScroll: true });
           if (target instanceof HTMLSelectElement && typeof target.showPicker === 'function') {
@@ -410,18 +475,29 @@ export class DualSenseCursor {
       const isSliderRoleHover =
         this._hoveredEl instanceof HTMLElement &&
         this._hoveredEl.getAttribute('role') === 'slider';
-      if (dpadDir !== 0 && (isRangeHover || isSliderRoleHover)) {
+      const pointerCandidate =
+        this._draggingPointerTarget ||
+        this._lastPointerHit ||
+        document.elementFromPoint(this.x, this.y);
+      const directPointerEl =
+        pointerCandidate instanceof Element && pointerCandidate.hasAttribute('data-pointer-interactive')
+          ? pointerCandidate
+          : null;
+      if (dpadDir !== 0 && (isRangeHover || isSliderRoleHover || directPointerEl)) {
         const nudge = () => {
           if (isRangeHover) {
             this._nudgeRange(/** @type {HTMLInputElement} */ (this._hoveredEl), dpadDir);
-          } else if (this._hoveredEl) {
-            this._hoveredEl.dispatchEvent(
-              new KeyboardEvent('keydown', {
-                key: dpadDir > 0 ? 'ArrowRight' : 'ArrowLeft',
-                bubbles: true,
-                cancelable: true,
-              })
-            );
+          } else {
+            const keyTarget = isSliderRoleHover ? this._hoveredEl : directPointerEl;
+            if (keyTarget) {
+              keyTarget.dispatchEvent(
+                new KeyboardEvent('keydown', {
+                  key: dpadDir > 0 ? 'ArrowRight' : 'ArrowLeft',
+                  bubbles: true,
+                  cancelable: true,
+                })
+              );
+            }
           }
         };
         const now = performance.now();
@@ -435,6 +511,18 @@ export class DualSenseCursor {
         }
       }
       this._prevDpadDir = dpadDir;
+
+      const dpadY = (buttons.dpadDown ? 1 : 0) - (buttons.dpadUp ? 1 : 0);
+      if (dpadY !== 0 && dpadY !== this._prevDpadY && directPointerEl) {
+        directPointerEl.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: dpadY > 0 ? 'ArrowDown' : 'ArrowUp',
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+      }
+      this._prevDpadY = dpadY;
     }
   }
 
@@ -449,6 +537,8 @@ export class DualSenseCursor {
     window.removeEventListener('pointerup', this._onPointerUp);
     window.removeEventListener('pointercancel', this._onPointerUp);
     window.removeEventListener('resize', this._onResize);
+    window.removeEventListener('blur', this._onFocusLost);
+    document.removeEventListener('visibilitychange', this._onFocusLost);
     this._setVisible(false);
     this._el.remove();
   }

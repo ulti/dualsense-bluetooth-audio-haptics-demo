@@ -242,7 +242,7 @@ function hex16(v) {
  * @property {number} stateReportsSent - Total 0x32 state reports sent.
  * @property {number} pluggedUsbPower - Raw USB power flag (0 or 1).
  * @property {number} pluggedHeadphones - Raw headphones plugged flag (0 or 1).
- * @property {number[]} deltas - Send interval deltas (ms) since last heartbeat.
+ * @property {(number | null)[]} deltas - Send interval deltas (ms) since last heartbeat (`null` for skipped silent frames).
  * @property {number[]} energy - Haptic frame energy values since last heartbeat.
  */
 
@@ -277,6 +277,7 @@ export class DualSenseClient extends EventTarget {
     this._resolveHidDisconnected = null;
     this._registeredAudioContexts = new WeakSet();
     this._activeWorkletNode = null;
+    this._workletConnected = false;
     /** @type {AudioContext | null} */
     this.audioContext = null;
     /** @type {GainNode | null} */
@@ -505,24 +506,23 @@ export class DualSenseClient extends EventTarget {
 
       this.hidDevice = device;
       if (this.worker) {
-        await new Promise((resolve) => {
+        const ok = await new Promise((resolve) => {
           this._resolveHidReady = resolve;
-          this.worker.postMessage({ action: 'init-hid' });
+          this.worker.postMessage({ action: 'init-hid', controls: this.controls });
         });
+        if (!ok) {
+          if (this.hidDevice === device) {
+            this.hidDevice = null;
+          }
+          return;
+        }
       }
 
       if (this.hidDevice !== device || !device.opened) return;
 
       this._emitLog(`Connected: ${device.productName} [${vidpid}]`);
 
-      for (let i = 0; i < 3; i++) {
-        if (this.hidDevice !== device || !device.opened) return;
-        this.sendStateReport();
-        await new Promise((r) => setTimeout(r, 30));
-      }
-      if (this.hidDevice !== device || !device.opened) return;
-
-      if (this._activeWorkletNode) {
+      if (this._activeWorkletNode && !this._workletConnected) {
         this._connectWorkletToWorker(this._activeWorkletNode);
       }
 
@@ -651,6 +651,7 @@ export class DualSenseClient extends EventTarget {
       [channel.port2]
     );
     workletNode.port.postMessage({ action: 'set-audio-port', port: channel.port1 }, [channel.port1]);
+    this._workletConnected = true;
   }
 
   /**
@@ -683,7 +684,11 @@ export class DualSenseClient extends EventTarget {
 
       const workletNode = await this.createAudioNode(audioContext);
       const audioInput = audioContext.createGain();
+      audioInput.channelCount = 2;
+      audioInput.channelCountMode = 'explicit';
       const hapticInput = audioContext.createGain();
+      hapticInput.channelCount = 2;
+      hapticInput.channelCountMode = 'explicit';
       const merger = audioContext.createChannelMerger(4);
       const zeroGain = audioContext.createGain();
       zeroGain.gain.value = 0;

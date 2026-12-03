@@ -142,15 +142,15 @@ export function quatToEulerDeg(q) {
 export class OrientationFilter {
   /**
    * @param {Object} [options]
-   * @param {number} [options.smoothing=0.65] Output & accel smoothing in [0, 0.95]
+   * @param {number} [options.smoothing=0.65] Output SLERP smoothing in [0, 0.95]
    * @param {number} [options.kp=1.6] Proportional accelerometer correction gain
-   * @param {number} [options.ki=0.05] Integral gyro bias correction gain
+   * @param {number} [options.ki=0] Integral gyro bias correction gain (disabled by default; stationary bias tracker is used instead)
    * @param {number} [options.gyroDeadbandDeg=0.45] Stationary gyro deadband (°/s)
    */
   constructor({
     smoothing = 0.65,
     kp = 1.6,
-    ki = 0.05,
+    ki = 0,
     gyroDeadbandDeg = 0.45,
     axisMap = DEFAULT_AXIS_MAP,
   } = {}) {
@@ -160,14 +160,24 @@ export class OrientationFilter {
     this.gyroDeadbandRad = gyroDeadbandDeg * DEG_TO_RAD;
     this.axisMap = JSON.parse(JSON.stringify(axisMap));
 
+    this._initState();
+  }
+
+  _initState() {
     this.quat = quatIdentity();
     this.displayQuat = quatIdentity();
     this.integralError = { x: 0, y: 0, z: 0 };
     this.filteredAccel = { x: 0, y: 0, z: 1 };
     this.lastAccel = { x: 0, y: 0, z: 1 };
     this.linearAccel = { x: 0, y: 0, z: 0 };
+    this.hapticAccel = { x: 0, y: 0, z: 0 };
+    this._linAccelLow = { x: 0, y: 0, z: 0 };
     this.worldVelocity = { x: 0, y: 0, z: 0 };
+    this._accelMean = { x: 0, y: 0, z: 1 };
+    this._accelVar = 0;
     this._stationaryTime = 0;
+    this._brakeLockout = { x: 0, y: 0, z: 0 };
+    this._brakeSign = { x: 0, y: 0, z: 0 };
     this.lastGyro = { x: 0, y: 0, z: 0 };
     this.gyroBias = { x: 0, y: 0, z: 0 };
     this.hasExplicitGyroBias = false;
@@ -205,31 +215,7 @@ export class OrientationFilter {
   }
 
   reset() {
-    this.quat = quatIdentity();
-    this.displayQuat = quatIdentity();
-    this.integralError = { x: 0, y: 0, z: 0 };
-    this.filteredAccel = { x: 0, y: 0, z: 1 };
-    this.lastAccel = { x: 0, y: 0, z: 1 };
-    this.linearAccel = { x: 0, y: 0, z: 0 };
-    this.worldVelocity = { x: 0, y: 0, z: 0 };
-    this._stationaryTime = 0;
-    this.lastGyro = { x: 0, y: 0, z: 0 };
-    this.gyroBias = { x: 0, y: 0, z: 0 };
-    this.hasExplicitGyroBias = false;
-    this.hasInitialized = false;
-    this.autoRecenter = false;
-    this.lastTimestampMs = null;
-    this.lastSensorTimestamp = null;
-    this.accelTrust = 1;
-  }
-
-  setAutoRecenter(active) {
-    this.autoRecenter = Boolean(active);
-  }
-
-  setGyroBias(bias) {
-    this.gyroBias = { x: bias.x || 0, y: bias.y || 0, z: bias.z || 0 };
-    this.hasExplicitGyroBias = true;
+    this._initState();
   }
 
   /**
@@ -283,6 +269,8 @@ export class OrientationFilter {
       const mag = Math.hypot(axRaw, ayRaw, azRaw);
       if (mag > 0.2) {
         this.filteredAccel = { x: axRaw, y: ayRaw, z: azRaw };
+        this._accelMean = { x: axRaw, y: ayRaw, z: azRaw };
+        this._accelVar = 0;
         this.quat = this._quatFromAccel(axRaw / mag, ayRaw / mag, azRaw / mag);
         this.displayQuat = { ...this.quat };
         this.hasInitialized = true;
@@ -290,36 +278,56 @@ export class OrientationFilter {
       return this.displayQuat;
     }
 
-    // 1. Low-pass filter accelerometer to reject high-frequency haptic chassis vibration
-    // Cutoff scales down as smoothing increases (tau from ~15ms at 0 to ~180ms at 0.95)
-    const accelTau = 0.015 + this.smoothing * 0.17;
+    // 1. Lightly low-pass filter accelerometer for haptic spike rejection WITHOUT adding
+    //    large phase lag during rotations (smoothing slider only affects displayQuat SLERP).
+    const accelTau = 0.008;
     const accelAlpha = 1 - Math.exp(-dt / accelTau);
     this.filteredAccel.x += accelAlpha * (axRaw - this.filteredAccel.x);
     this.filteredAccel.y += accelAlpha * (ayRaw - this.filteredAccel.y);
     this.filteredAccel.z += accelAlpha * (azRaw - this.filteredAccel.z);
 
-    // 2. Compute adaptive accelerometer trust based on raw magnitude deviation from 1g.
-    // During strong haptics or sudden linear shakes, |accel| spikes away from 1g;
-    // attenuating accel trust prevents vibrations from pulling pitch/roll.
+    // Track short-window accelerometer variance to detect both haptics and horizontal translation
+    const varAlpha = 1 - Math.exp(-dt / 0.035);
+    const dmx = axRaw - this._accelMean.x;
+    const dmy = ayRaw - this._accelMean.y;
+    const dmz = azRaw - this._accelMean.z;
+    this._accelMean.x += varAlpha * dmx;
+    this._accelMean.y += varAlpha * dmy;
+    this._accelMean.z += varAlpha * dmz;
+    const sqDev = dmx * dmx + dmy * dmy + dmz * dmz;
+    this._accelVar += varAlpha * (sqDev - this._accelVar);
+    const accelStd = Math.sqrt(Math.max(0, this._accelVar));
+
+    // Track angular rate magnitude
+    const gyroMag = Math.hypot(gx, gy, gz);
+
+    // 2. Compute adaptive accelerometer trust combining:
+    //    - magnitude deviation from 1g (rejects vertical accel & haptics)
+    //    - gyro rate gate (prevents lagged accel from fighting gyro during rotation)
+    //    - accel variance gate (rejects horizontal translation & haptics even when |a| ≈ 1g)
     const rawMag = Math.hypot(axRaw, ayRaw, azRaw);
     const dev = Math.abs(rawMag - 1.0);
-    this.accelTrust = Math.exp(-dev * dev * 14);
+    const magTrust = Math.exp(-dev * dev * 25);
+    const rotGate = Math.exp(-Math.pow(gyroMag / (20 * DEG_TO_RAD), 2));
+    const dynTrust = Math.exp(-Math.pow(accelStd / 0.035, 2));
+    this.accelTrust = magTrust * rotGate * dynTrust;
 
     // Auto-track stationary gyro bias when controller is still and not vibrating
-    const gyroMag = Math.hypot(gx, gy, gz);
-    if (gyroMag < 3.0 * DEG_TO_RAD && dev < 0.08) {
+    if (gyroMag < 3.0 * DEG_TO_RAD && dev < 0.06 && accelStd < 0.02) {
       const biasAlpha = 1 - Math.exp(-dt / 1.5);
       this.gyroBias.x += biasAlpha * (motion.gyro.rad.x - this.gyroBias.x);
       this.gyroBias.y += biasAlpha * (motion.gyro.rad.y - this.gyroBias.y);
       this.gyroBias.z += biasAlpha * (motion.gyro.rad.z - this.gyroBias.z);
     }
 
-    // Apply small-signal gyro deadband to suppress stationary drift
-    if (Math.abs(gx) < this.gyroDeadbandRad) gx = 0;
-    if (Math.abs(gy) < this.gyroDeadbandRad) gy = 0;
-    if (Math.abs(gz) < this.gyroDeadbandRad) gz = 0;
+    // Isotropic small-signal gyro deadband to suppress stationary drift without axis distortion
+    if (gyroMag < this.gyroDeadbandRad) {
+      gx = 0;
+      gy = 0;
+      gz = 0;
+    }
 
-    // 3. Mahony attitude correction using filtered accelerometer
+    // 3. Mahony attitude correction using lightly-filtered accelerometer
     const filtMag = Math.hypot(
       this.filteredAccel.x,
       this.filteredAccel.y,
@@ -342,7 +350,7 @@ export class OrientationFilter {
       const ey = az * vx - ax * vz;
       const ez = ax * vy - ay * vx;
 
-      // No floor on effKp so sustained linear acceleration cannot tilt the gravity reference
+      // No floor on effKp so linear acceleration & rotations cannot tilt the gravity reference
       const effKp = this.kp * this.accelTrust;
       const effKi = this.ki * this.accelTrust;
 
@@ -367,43 +375,105 @@ export class OrientationFilter {
       z: z + (w * gz + x * gy - y * gx) * halfDt,
     });
 
-    // 4a. Subtract gravity using the newly updated quaternion so rotation doesn't leak 1g
+    // 4a. Subtract gravity using the newly updated quaternion and estimate world velocity
     {
       const q = this.quat;
       const vx = 2 * (q.x * q.z - q.w * q.y);
       const vy = 2 * (q.y * q.z + q.w * q.x);
       const vz = q.w * q.w - q.x * q.x - q.y * q.y + q.z * q.z;
 
-      const linDeadband = 0.03;
       const lx = axRaw - vx;
       const ly = ayRaw - vy;
       const lz = azRaw - vz;
-      this.linearAccel = {
-        x: Math.abs(lx) < linDeadband ? 0 : lx,
-        y: Math.abs(ly) < linDeadband ? 0 : ly,
-        z: Math.abs(lz) < linDeadband ? 0 : lz,
+
+      const softDeadband = (val, db) => {
+        const a = Math.abs(val);
+        return a <= db ? 0 : Math.sign(val) * (a - db);
       };
 
-      const worldLin = rotateVecByQuat(this.linearAccel, q);
-      const rotTrust = Math.exp(-Math.pow(gyroMag / (75 * DEG_TO_RAD), 2));
-      const motionDeadband = 0.02;
-      const wlx = (Math.abs(worldLin.x) < motionDeadband ? 0 : worldLin.x) * rotTrust;
-      const wly = (Math.abs(worldLin.y) < motionDeadband ? 0 : worldLin.y) * rotTrust;
-      const wlz = (Math.abs(worldLin.z) < motionDeadband ? 0 : worldLin.z) * rotTrust;
+      this.linearAccel = {
+        x: softDeadband(lx, 0.015),
+        y: softDeadband(ly, 0.015),
+        z: softDeadband(lz, 0.015),
+      };
 
-      const linMag = Math.hypot(wlx, wly, wlz);
-      if (linMag === 0 && gyroMag < 4.0 * DEG_TO_RAD) {
+      // High-pass filtered linear accel for visual haptic chassis vibration (avoids braking kick)
+      const hpAlpha = 1 - Math.exp(-dt / 0.012);
+      this._linAccelLow.x += hpAlpha * (lx - this._linAccelLow.x);
+      this._linAccelLow.y += hpAlpha * (ly - this._linAccelLow.y);
+      this._linAccelLow.z += hpAlpha * (lz - this._linAccelLow.z);
+      this.hapticAccel = {
+        x: lx - this._linAccelLow.x,
+        y: ly - this._linAccelLow.y,
+        z: lz - this._linAccelLow.z,
+      };
+
+      // Attenuate velocity integration only during genuinely fast rotations where
+      // lever-arm (centripetal/tangential) acceleration becomes significant (>60 deg/s),
+      // so normal wrist wobble during handheld translation still moves freely.
+      const rotVelTrust = Math.exp(-Math.pow(gyroMag / (90 * DEG_TO_RAD), 2));
+
+      const worldLin = rotateVecByQuat({ x: lx, y: ly, z: lz }, q);
+      const wlx = softDeadband(worldLin.x, 0.015) * rotVelTrust;
+      const wly = softDeadband(worldLin.y, 0.015) * rotVelTrust;
+      const wlz = softDeadband(worldLin.z, 0.015) * rotVelTrust;
+
+      // Variance-based Zero-Velocity Update (ZUPT): a stationary controller has near-zero
+      // accel variance, low gyro rate, and small gravity-subtracted linear accel.
+      const rawLinMag = Math.hypot(lx, ly, lz);
+      const isQuiet = accelStd < 0.025 && gyroMag < 6.0 * DEG_TO_RAD && rawLinMag < 0.045;
+      if (isQuiet) {
         this._stationaryTime += dt;
       } else {
         this._stationaryTime = 0;
       }
 
-      const isStationary = this._stationaryTime > 0.08;
-      const velDecay = isStationary ? Math.exp(-dt / 0.05) : Math.exp(-dt / 1.5);
-      const clampVel = (v) => Math.max(-5, Math.min(5, v));
-      this.worldVelocity.x = clampVel(this.worldVelocity.x * velDecay + wlx * 9.80665 * dt);
-      this.worldVelocity.y = clampVel(this.worldVelocity.y * velDecay + wly * 9.80665 * dt);
-      this.worldVelocity.z = clampVel(this.worldVelocity.z * velDecay + wlz * 9.80665 * dt);
+      const isStationary = this._stationaryTime > 0.045;
+      // Preserve velocity during real motion (long tau) so accel & decel integrals cancel
+      // cleanly instead of overshooting negative; brake rapidly during ZUPT or fast spins.
+      const velDecay = isStationary
+        ? Math.exp(-dt / 0.025)
+        : rotVelTrust < 0.2
+          ? Math.exp(-dt / 0.08)
+          : Math.exp(-dt / 8.0);
+
+      const integrateAxis = (axis, accelG) => {
+        const prevV = this.worldVelocity[axis];
+        if (isStationary) {
+          this._brakeLockout[axis] = 0;
+          const nextV = prevV * velDecay;
+          this.worldVelocity[axis] = Math.abs(nextV) < 0.002 ? 0 : nextV;
+          return;
+        }
+
+        let aG = accelG;
+        if (this._brakeLockout[axis] > 0) {
+          this._brakeLockout[axis] = Math.max(0, this._brakeLockout[axis] - dt);
+          if (Math.sign(aG) === this._brakeSign[axis] && Math.abs(aG) < 0.12) {
+            aG = 0;
+          } else if (Math.abs(aG) >= 0.12) {
+            this._brakeLockout[axis] = 0;
+          }
+        }
+
+        const dv = aG * 9.80665 * dt;
+        let nextV = prevV * velDecay + dv;
+
+        // Prevent deceleration braking tail from overshooting past zero into backward snap
+        if (prevV !== 0 && Math.sign(prevV) === -Math.sign(dv) && Math.sign(nextV) !== Math.sign(prevV)) {
+          if (Math.abs(prevV) > 0.02 || Math.abs(dv) > 0.01) {
+            this._brakeLockout[axis] = 0.09;
+            this._brakeSign[axis] = Math.sign(dv);
+          }
+          nextV = 0;
+        }
+
+        this.worldVelocity[axis] = Math.max(-5, Math.min(5, nextV));
+      };
+
+      integrateAxis('x', wlx);
+      integrateAxis('y', wly);
+      integrateAxis('z', wlz);
     }
 
     // 4b. Smoothly recenter yaw toward 0 when user is interacting with both sides of the controller
@@ -1328,16 +1398,16 @@ export class DualSenseOrientationVisualizer {
     this._lastFrameTime = now;
 
     const q = this.filter.displayQuat;
-    const la = this.filter.linearAccel;
+    const ha = this.filter.hapticAccel;
     const clampVib = (v) => Math.max(-0.08, Math.min(0.08, v * 0.06));
     const modelMat = mat4Multiply(
       quatToMat4(q),
-      mat4Translate(clampVib(la.x), clampVib(la.y), clampVib(la.z))
+      mat4Translate(clampVib(ha.x), clampVib(ha.y), clampVib(ha.z))
     );
-    const vibDecay = Math.exp(-dtSec / 0.05);
-    la.x *= vibDecay;
-    la.y *= vibDecay;
-    la.z *= vibDecay;
+    const vibDecay = Math.exp(-dtSec / 0.035);
+    ha.x *= vibDecay;
+    ha.y *= vibDecay;
+    ha.z *= vibDecay;
 
     gl.disable(gl.BLEND);
     gl.depthMask(true);

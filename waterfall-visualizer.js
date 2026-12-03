@@ -23,6 +23,7 @@ export class WaterfallVisualizer {
     this.showBasicPitch = false;
     this.showHarmonicSalience = false;
     this.showSwiftF0 = true;
+    this.showBeats = true;
     this.energy = 0;
 
     // Note collections
@@ -31,6 +32,12 @@ export class WaterfallVisualizer {
     this.activeBasicNotes = new Map(); // midi -> NoteVisual
     this.activeSalienceNotes = new Map(); // midi -> NoteVisual
     this.onsets = []; // Active onset flash pulses
+    this.drumHits = []; // Scrolling drum onset markers
+    this.beats = []; // Scrolling beat gridlines
+    this.currentBpm = 0;
+    this.bpmConfidence = 0;
+    this.beatMode = 'superflux';
+    this.beatStatus = 'ready';
 
     // Render loop state
     this.isRunning = false;
@@ -42,6 +49,10 @@ export class WaterfallVisualizer {
     this.lastSpectroTime = null;
     this.spectroScrollAccum = 0;
 
+    // Interactive piano axis state
+    this.hoveredPianoMidi = null;
+    this.pressedPianoMidi = null;
+
     if (this.pianoCanvas) {
       this.renderPianoAxis();
       if (typeof window !== 'undefined') {
@@ -49,6 +60,174 @@ export class WaterfallVisualizer {
         window.addEventListener('resize', this._onResize);
       }
     }
+  }
+
+  _computePianoLayout(width, height) {
+    const totalKeys = PIANO_MAX_MIDI - PIANO_MIN_MIDI + 1;
+    const midiToX = (m) => ((m - (PIANO_MIN_MIDI - 0.5)) / totalKeys) * width;
+    const bh = Math.round(height * 0.5);
+    const bw = Math.max(3, (0.64 / totalKeys) * width);
+
+    const whiteMidiList = [];
+    for (let m = PIANO_MIN_MIDI; m <= PIANO_MAX_MIDI; m++) {
+      if (!BLACK_KEY_CLASSES.has(m % 12)) {
+        whiteMidiList.push(m);
+      }
+    }
+
+    const whiteKeys = [];
+    for (let i = 0; i < whiteMidiList.length; i++) {
+      const midi = whiteMidiList[i];
+      const leftMidi = i === 0 ? PIANO_MIN_MIDI - 0.5 : (whiteMidiList[i - 1] + midi) / 2;
+      const rightMidi = i === whiteMidiList.length - 1 ? PIANO_MAX_MIDI + 0.5 : (midi + whiteMidiList[i + 1]) / 2;
+      const x0 = Math.round(midiToX(leftMidi)) + 0.5;
+      const x1 = Math.round(midiToX(rightMidi)) + 0.5;
+      const hasBlackOnLeft = i > 0 && midi - whiteMidiList[i - 1] === 2;
+      whiteKeys.push({ midi, x0, x1, hasBlackOnLeft });
+    }
+
+    const blackKeys = [];
+    for (let m = PIANO_MIN_MIDI; m <= PIANO_MAX_MIDI; m++) {
+      if (!BLACK_KEY_CLASSES.has(m % 12)) continue;
+      const cx = midiToX(m);
+      const bx = Math.round(cx - bw / 2) + 0.5;
+      const w = Math.max(2, Math.round(bw) - 1);
+      blackKeys.push({ midi: m, bx, w, bh });
+    }
+
+    return { whiteKeys, blackKeys, bh, bw };
+  }
+
+  /**
+   * Resolve the MIDI note number under a viewport coordinate on the piano axis canvas.
+   * @param {number} clientX
+   * @param {number} clientY
+   * @returns {number | null}
+   */
+  getPianoMidiAtClientPoint(clientX, clientY) {
+    if (!this.pianoCanvas) return null;
+    const rect = this.pianoCanvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    if (x < 0 || x > rect.width || y < 0 || y > rect.height) return null;
+
+    const { whiteKeys, blackKeys, bh } = this._computePianoLayout(rect.width, rect.height);
+    if (y <= bh) {
+      for (const k of blackKeys) {
+        if (x >= k.bx - 0.5 && x <= k.bx + k.w + 0.5) {
+          return k.midi;
+        }
+      }
+    }
+    for (const k of whiteKeys) {
+      if (x >= k.x0 - 0.5 && x <= k.x1 + 0.5) {
+        return k.midi;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Whether a viewport Y coordinate lies in the upper (black-key / chromatic) lane
+   * of the piano axis canvas.
+   * @param {number} clientY
+   * @returns {boolean}
+   */
+  isPianoUpperLaneClientY(clientY) {
+    if (!this.pianoCanvas) return false;
+    const rect = this.pianoCanvas.getBoundingClientRect();
+    if (rect.height <= 0) return false;
+    const bh = Math.round(rect.height * 0.5);
+    return clientY - rect.top <= bh;
+  }
+
+  /**
+   * Return the next MIDI key to the left (`dir < 0`) or right (`dir > 0`).
+   * In the upper lane (`upperLane = true`), steps chromatically (visiting black and white keys);
+   * in the lower lane (`upperLane = false`), steps between white keys only.
+   * @param {number} midi
+   * @param {number} dir
+   * @param {boolean} upperLane
+   * @returns {number | null}
+   */
+  getAdjacentPianoMidi(midi, dir, upperLane) {
+    if (typeof midi !== 'number' || !dir) return null;
+    const step = dir > 0 ? 1 : -1;
+    if (upperLane) {
+      const next = midi + step;
+      return next >= PIANO_MIN_MIDI && next <= PIANO_MAX_MIDI ? next : null;
+    }
+    for (let m = midi + step; m >= PIANO_MIN_MIDI && m <= PIANO_MAX_MIDI; m += step) {
+      if (!BLACK_KEY_CLASSES.has(m % 12)) {
+        return m;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Map a MIDI key down into the white-key lane: white keys stay on the same note,
+   * black keys move to the next higher white key.
+   * @param {number} midi
+   * @returns {number}
+   */
+  getPianoLowerLaneMidi(midi) {
+    if (BLACK_KEY_CLASSES.has(midi % 12)) {
+      return Math.min(PIANO_MAX_MIDI, midi + 1);
+    }
+    return midi;
+  }
+
+  /**
+   * Return the viewport center point for a given MIDI key on the piano axis canvas
+   * in either the upper (black-key/chromatic) or lower (white-key) lane.
+   * @param {number} midi
+   * @param {boolean | null} [upperLane=null]
+   * @returns {{ x: number, y: number } | null}
+   */
+  getPianoKeyClientCenter(midi, upperLane = null) {
+    if (!this.pianoCanvas || typeof midi !== 'number') return null;
+    const rect = this.pianoCanvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const { whiteKeys, bh } = this._computePianoLayout(rect.width, rect.height);
+    const useUpper = upperLane === null ? BLACK_KEY_CLASSES.has(midi % 12) : Boolean(upperLane);
+    if (useUpper) {
+      const totalKeys = PIANO_MAX_MIDI - PIANO_MIN_MIDI + 1;
+      const cx = ((midi - (PIANO_MIN_MIDI - 0.5)) / totalKeys) * rect.width;
+      return {
+        x: rect.left + cx,
+        y: rect.top + bh * 0.5,
+      };
+    }
+    const k = whiteKeys.find((w) => w.midi === midi);
+    if (!k) return null;
+    return {
+      x: rect.left + (k.x0 + k.x1) * 0.5,
+      y: rect.top + bh + (rect.height - bh) * 0.5,
+    };
+  }
+
+  /**
+   * Update the subtly highlighted hovered piano key.
+   * @param {number | null} midi
+   */
+  setHoveredPianoMidi(midi) {
+    const next = typeof midi === 'number' ? midi : null;
+    if (next === this.hoveredPianoMidi) return;
+    this.hoveredPianoMidi = next;
+    this.renderPianoAxis();
+  }
+
+  /**
+   * Update the actively pressed piano key highlight.
+   * @param {number | null} midi
+   */
+  setPressedPianoMidi(midi) {
+    const next = typeof midi === 'number' ? midi : null;
+    if (next === this.pressedPianoMidi) return;
+    this.pressedPianoMidi = next;
+    this.renderPianoAxis();
   }
 
   /**
@@ -73,18 +252,7 @@ export class WaterfallVisualizer {
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, width, height);
 
-    const totalKeys = PIANO_MAX_MIDI - PIANO_MIN_MIDI + 1;
-    const midiToX = (m) => ((m - (PIANO_MIN_MIDI - 0.5)) / totalKeys) * width;
-
-    const whiteKeys = [];
-    for (let m = PIANO_MIN_MIDI; m <= PIANO_MAX_MIDI; m++) {
-      if (!BLACK_KEY_CLASSES.has(m % 12)) {
-        whiteKeys.push(m);
-      }
-    }
-
-    const bh = Math.round(height * 0.5);
-    const bw = Math.max(3, (0.64 / totalKeys) * width);
+    const { whiteKeys, blackKeys, bh } = this._computePianoLayout(width, height);
 
     // Subtle top baseline
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.3)';
@@ -94,16 +262,19 @@ export class WaterfallVisualizer {
     ctx.lineTo(width, 0.5);
     ctx.stroke();
 
-    // White key divider ticks & C octave labels
+    // White key highlights, divider ticks & C octave labels
     for (let i = 0; i < whiteKeys.length; i++) {
-      const m = whiteKeys[i];
-      const leftMidi = i === 0 ? PIANO_MIN_MIDI - 0.5 : (whiteKeys[i - 1] + m) / 2;
-      const rightMidi = i === whiteKeys.length - 1 ? PIANO_MAX_MIDI + 0.5 : (m + whiteKeys[i + 1]) / 2;
-      const x0 = Math.round(midiToX(leftMidi)) + 0.5;
-      const x1 = Math.round(midiToX(rightMidi)) + 0.5;
+      const { midi: m, x0, x1, hasBlackOnLeft } = whiteKeys[i];
+
+      if (m === this.pressedPianoMidi) {
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.34)';
+        ctx.fillRect(x0, 1, Math.max(1, x1 - x0), height - 1);
+      } else if (m === this.hoveredPianoMidi) {
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.16)';
+        ctx.fillRect(x0, 1, Math.max(1, x1 - x0), height - 1);
+      }
 
       // Draw left divider: full height if no black key sits on it (A0, E|F, B|C), else below the black key
-      const hasBlackOnLeft = i > 0 && m - whiteKeys[i - 1] === 2;
       ctx.strokeStyle = m % 12 === 0 ? 'rgba(148, 163, 184, 0.42)' : 'rgba(148, 163, 184, 0.22)';
       ctx.beginPath();
       ctx.moveTo(x0, hasBlackOnLeft ? bh : 0);
@@ -120,7 +291,7 @@ export class WaterfallVisualizer {
 
       if (m % 12 === 0) {
         const octave = Math.floor(m / 12) - 1;
-        ctx.fillStyle = 'rgba(148, 163, 184, 0.85)';
+        ctx.fillStyle = m === this.pressedPianoMidi ? 'rgba(224, 242, 254, 0.98)' : 'rgba(148, 163, 184, 0.85)';
         ctx.font = '500 9px Inter, system-ui, sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'bottom';
@@ -128,14 +299,28 @@ export class WaterfallVisualizer {
       }
     }
 
-    // Black key outlines centered at exact semitone log-frequency positions
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.42)';
-    for (let m = PIANO_MIN_MIDI; m <= PIANO_MAX_MIDI; m++) {
-      if (!BLACK_KEY_CLASSES.has(m % 12)) continue;
-      const cx = midiToX(m);
-      const bx = Math.round(cx - bw / 2) + 0.5;
-      const w = Math.max(2, Math.round(bw) - 1);
+    // Black keys centered at exact semitone log-frequency positions
+    for (const { midi: m, bx, w } of blackKeys) {
+      const isPressed = m === this.pressedPianoMidi;
+      const isHovered = m === this.hoveredPianoMidi;
 
+      // Mask any adjacent white-key highlight underneath the black key
+      ctx.fillStyle = '#0f111a';
+      ctx.fillRect(bx, 0, w, bh);
+
+      if (isPressed) {
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.55)';
+        ctx.fillRect(bx, 0, w, bh);
+      } else if (isHovered) {
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.32)';
+        ctx.fillRect(bx, 0, w, bh);
+      }
+
+      ctx.strokeStyle = isPressed
+        ? 'rgba(125, 211, 252, 0.95)'
+        : isHovered
+          ? 'rgba(226, 232, 240, 0.7)'
+          : 'rgba(148, 163, 184, 0.42)';
       ctx.beginPath();
       ctx.moveTo(bx, 0);
       ctx.lineTo(bx, bh);
@@ -287,6 +472,35 @@ export class WaterfallVisualizer {
   }
 
   /**
+   * Handle drum onset event from beat-worker
+   */
+  handleDrumOnset(event) {
+    if (!this.showBeats || !event) return;
+    this.drumHits.push(event);
+  }
+
+  /**
+   * Handle beat grid tick from beat-worker
+   */
+  handleBeatTick(event) {
+    if (!event) return;
+    if (event.bpm > 0) {
+      this.currentBpm = event.bpm;
+      this.bpmConfidence = event.confidence || 0;
+    }
+    if (!this.showBeats) return;
+    this.beats.push(event);
+  }
+
+  /**
+   * Handle beat detector status updates
+   */
+  handleBeatStatus({ mode, status }) {
+    if (mode) this.beatMode = mode;
+    if (status) this.beatStatus = status;
+  }
+
+  /**
    * Reset all note history
    */
   clear() {
@@ -295,6 +509,12 @@ export class WaterfallVisualizer {
     this.activeBasicNotes.clear();
     this.activeSalienceNotes.clear();
     this.onsets = [];
+    this.drumHits = [];
+    this.beats = [];
+    this.currentBpm = 0;
+    this.bpmConfidence = 0;
+    this.beatMode = 'superflux';
+    this.beatStatus = 'ready';
     this.lastSpectroTime = null;
     this.spectroScrollAccum = 0;
     if (this.spectroCtx && this.spectroCanvas.width > 0 && this.spectroCanvas.height > 0) {
@@ -618,7 +838,98 @@ export class WaterfallVisualizer {
     }
     this.onsets = activeOnsets;
 
-    // 6. LAYER 5: Eruption Baseline (Current Time Anchor)
+    // 6. LAYER 5: Beat Gridlines, Drum Hits & BPM Badge
+    this.beats = this.beats.filter((b) => (now - b.time) <= this.timeWindow);
+    this.drumHits = this.drumHits.filter((h) => (now - h.time) <= this.timeWindow);
+
+    if (this.showBeats) {
+      // Scrolling horizontal beat gridlines
+      for (const beat of this.beats) {
+        const age = now - beat.time;
+        if (age < 0) continue;
+        const y = this.timeToY(beat.time, now, height);
+        const fade = Math.max(0.08, 1 - age / this.timeWindow);
+        ctx.strokeStyle = `rgba(255, 255, 255, ${(0.28 * fade).toFixed(3)})`;
+        ctx.lineWidth = age < 0.1 ? 2 : 1;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+        ctx.stroke();
+
+        // Subtle baseline pulse on beat arrival
+        if (age < 0.14) {
+          const pulseAlpha = (1 - age / 0.14) * 0.22;
+          ctx.fillStyle = `rgba(255, 255, 255, ${pulseAlpha.toFixed(3)})`;
+          ctx.fillRect(0, height - 4, width, 4);
+        }
+      }
+
+      // Scrolling drum onset markers (Kick / Snare / Hat)
+      const drumStyles = {
+        kick: { fill: '249, 115, 22', label: 'K' },   // orange
+        snare: { fill: '251, 191, 36', label: 'S' },  // amber
+        hat: { fill: '226, 232, 240', label: 'H' },   // slate-white
+      };
+      for (const hit of this.drumHits) {
+        const age = now - hit.time;
+        if (age < 0) continue;
+        const y = this.timeToY(hit.time, now, height);
+        const x0 = Math.max(0, freqToX(hit.minHz, width));
+        const x1 = Math.min(width, freqToX(hit.maxHz, width));
+        const bandW = Math.max(10, x1 - x0);
+        const style = drumStyles[hit.band] || drumStyles.kick;
+        const alpha = Math.max(0.15, (1 - age / this.timeWindow) * (0.55 + 0.45 * hit.strength));
+
+        ctx.fillStyle = `rgba(${style.fill}, ${alpha.toFixed(3)})`;
+        ctx.fillRect(x0, y - 2, bandW, 4);
+
+        // Bright attack flare at eruption baseline
+        if (age < 0.16) {
+          const flareAlpha = (1 - age / 0.16) * 0.85;
+          ctx.fillStyle = `rgba(${style.fill}, ${flareAlpha.toFixed(3)})`;
+          ctx.fillRect(x0, height - 8, bandW, 8);
+        }
+      }
+
+      // Live BPM Badge (top-right)
+      const modeTag = this.beatMode === 'essentia' ? 'ESS' : (this.beatMode === 'tcn' ? 'TCN' : 'SF');
+      let bpmText = '';
+      if (this.beatStatus === 'model-missing') {
+        bpmText = `${modeTag}: no beatnet.onnx`;
+      } else if (this.beatStatus === 'loading') {
+        bpmText = `${modeTag}: loading…`;
+      } else if (this.currentBpm > 0) {
+        bpmText = `${Math.round(this.currentBpm)} BPM · ${modeTag}`;
+      }
+      if (bpmText) {
+        ctx.save();
+        ctx.font = '600 11px Inter, system-ui, sans-serif';
+        const textW = ctx.measureText(bpmText).width;
+        const padX = 8;
+        const boxW = textW + padX * 2;
+        const boxH = 20;
+        const bx = width - boxW - 10;
+        const by = 10;
+
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+        ctx.strokeStyle = this.beatStatus === 'model-missing'
+          ? 'rgba(248, 113, 113, 0.65)'
+          : 'rgba(249, 115, 22, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, boxW, boxH, 4);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = this.beatStatus === 'model-missing' ? '#fca5a5' : '#fdba74';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(bpmText, bx + boxW / 2, by + boxH / 2 + 0.5);
+        ctx.restore();
+      }
+    }
+
+    // 7. LAYER 6: Eruption Baseline (Current Time Anchor)
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
     ctx.lineWidth = 1;
     ctx.beginPath();
