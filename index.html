@@ -3,166 +3,217 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>DualSense Bluetooth Audio & Haptics Demo</title>
+  <title>DullShark</title>
   <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body class="is-disconnected">
+  <div
+    id="jitter-pill"
+    class="jitter-pill"
+    data-hover-expand="true"
+    aria-label="Audio report interval jitter"
+    hidden
+  >
+    <span class="jitter-pill-label">Jitter</span>
+    <div class="jitter-pill-viewport">
+      <canvas id="jitter-canvas"></canvas>
+    </div>
+    <span id="jitter-stats" class="jitter-value jitter-pill-stats">0.0ms</span>
+  </div>
+
+  <div class="top-right-controls">
+    <div id="battery-tile" class="battery-pill" role="img" aria-label="Controller battery" hidden>
+      <svg id="battery-svg" class="battery-tri-svg" viewBox="0 0 83 32" aria-hidden="true">
+        <!-- 60° right-tilted outer battery shell & terminal cap -->
+        <polygon class="battery-shell-bg" points="16.5,3.5 75.5,3.5 61.1,28.5 2.1,28.5" />
+        <polygon class="battery-cap-shape" points="73.8,10 80.2,10 73.3,22 66.9,22" />
+        <!-- 2x10 equilateral triangular charge cells populated by script.js -->
+        <g id="battery-tri-cells" class="battery-tri-cells"></g>
+        <!-- Crisp right-tilted outer border stroke -->
+        <polygon class="battery-shell-stroke" points="16.5,3.5 75.5,3.5 61.1,28.5 2.1,28.5" fill="none" />
+      </svg>
+    </div>
+
+    <button
+      id="toggle-notifications-btn"
+      class="alerts-pill-btn"
+      type="button"
+      data-haptic="custom"
+      aria-pressed="false"
+      aria-label="Connection alerts"
+    >
+      <span id="toggle-notifications-label" class="alerts-pill-label">Connection alerts</span>
+      <span id="toggle-notifications-icon" class="alerts-pill-icon" aria-hidden="true">🔕</span>
+    </button>
+  </div>
+
+  <!-- Full-viewport spectrum & piano backdrop anchored behind the translucent upper UI -->
+  <div id="spectral-stage-fixed" class="spectral-stage-fixed" hidden>
+    <div class="spectral-stage-frame">
+      <canvas id="spectral-canvas"></canvas>
+      <canvas id="piano-axis-canvas" data-pointer-interactive="true"></canvas>
+    </div>
+  </div>
+
   <div class="container">
     <header>
-      <h1>DualSense Bluetooth Audio & Haptics Demo</h1>
+      <h1 class="brand-logo-heading">
+        <span class="sr-only">DullShark</span>
+        <canvas id="brand-logo-canvas" class="brand-logo-canvas" aria-hidden="true"></canvas>
+      </h1>
     </header>
 
-    <!-- Connection Section -->
-    <div class="card">
-      <div class="card-title">
-        <span>Connection</span>
-        <div id="connection-status" class="status-badge">
-          <div class="status-dot"></div>
-          <span id="status-text">Disconnected</span>
-        </div>
-      </div>
-      <div class="row" style="margin-bottom: 15px;">
-        <button id="connect-btn" class="btn btn-primary">Connect DualSense</button>
-        <button id="toggle-notifications-btn" class="btn btn-secondary" type="button" aria-pressed="false" title="Notify when DualSense connects or disconnects in the background">🔕 Alerts</button>
-        <button id="toggle-perf-hud-btn" class="btn btn-secondary perf-toggle-btn" type="button" aria-pressed="false" title="Toggle live performance HUD" style="margin-left: auto;">📊 Perf HUD</button>
-      </div>
-    </div>
+    <!-- Unified Controls Block -->
+    <div id="connection-card" class="card unified-controls-card">
+      <div id="connection-grid" class="feature-grid connection-grid">
+        <button id="connect-btn" class="btn btn-primary" type="button">Connect DualSense</button>
 
-    <!-- Audio-Driven HD Waveform Haptics Section -->
-    <div class="card" style="border-color: var(--haptic);">
-      <div class="card-title">
-        <span>Audio and Haptics</span>
+        <button id="motion-tile" type="button" class="tile tile--motion" aria-label="Disconnect DualSense" title="Disconnect DualSense" hidden>
+          <span class="orientation-canvas-wrap">
+            <canvas id="orientation-bg-canvas"></canvas>
+            <canvas id="orientation-canvas"></canvas>
+            <canvas id="orientation-hud-canvas"></canvas>
+          </span>
+          <span class="motion-disconnect-overlay" aria-hidden="true">
+            <span class="motion-disconnect-text">Disconnect</span>
+          </span>
+        </button>
       </div>
 
-      <div class="row" style="margin-bottom: 15px;">
-        <button id="toggle-audio-btn" class="btn btn-success" disabled>▶ Start capture</button>
-        <div class="segmented-radio" role="radiogroup" aria-label="Opus frames per Bluetooth HID packet">
-          <button id="packet-frames-1-btn" class="segmented-option is-active" role="radio" aria-checked="true" title="1 frame per packet (10.7ms, combined state)">1 frame (10.7ms)</button>
-          <button id="packet-frames-2-btn" class="segmented-option" role="radio" aria-checked="false" title="2 frames per packet (21.3ms)">2 frames (21.3ms)</button>
-        </div>
-        <div class="jitter-widget" title="Audio report interval jitter">
-          <canvas id="jitter-canvas"></canvas>
-          <span id="jitter-stats" class="jitter-value">0.0ms</span>
-        </div>
-      </div>
+      <div id="audio-card" class="feature-grid audio-grid" hidden>
+        <!-- Row 1: Capture | Sound | Haptics | Lights -->
+        <button id="toggle-audio-btn" class="btn btn-success capture-tile-btn" type="button" data-haptic="custom" aria-label="Start capture" disabled>
+          <span id="capture-idle-label" class="capture-idle-label">▶ Start capture</span>
+          <span id="capture-meter-wrap" class="capture-meter-wrap" aria-hidden="true" hidden>
+            <canvas id="capture-meter-canvas" width="120" height="60"></canvas>
+          </span>
+          <span id="capture-stop-overlay" class="capture-stop-overlay" aria-hidden="true" hidden>
+            <span class="capture-stop-text">Stop capturing</span>
+          </span>
+        </button>
 
-      <div class="row" style="margin-bottom: 15px;">
-        <button id="toggle-sound-btn" class="btn btn-haptic">😮 Sound</button>
-
-        <div class="control-group">
-          <span class="control-label">Volume: <span id="volume-val">80</span>%</span>
-          <input type="range" id="volume-slider" min="0" max="100" value="80">
-        </div>
-
-        <div class="segmented-radio" role="radiogroup" aria-label="Audio output target">
-          <button id="audio-target-speaker-btn" class="segmented-option is-active" role="radio" aria-checked="true">🔊 Speaker</button>
-          <button id="audio-target-headset-btn" class="segmented-option" role="radio" aria-checked="false">🎧 Headset</button>
-        </div>
-      </div>
-
-      <div class="row" style="margin-bottom: 15px;">
-        <button id="toggle-haptic-btn" class="btn btn-haptic">📳 Haptics</button>
-
-        <div class="control-group">
-          <span class="control-label">Intensity: <span id="haptic-amp-val">50</span>%</span>
-          <input type="range" id="haptic-amp-slider" min="0" max="100" step="5" value="50">
-        </div>
-
-        <div class="control-group">
-          <span class="control-label">Low pass: <span id="filter-frequency-val">150 Hz</span></span>
-          <div
-            class="filter-widget"
-            id="filter-widget"
-            role="slider"
-            tabindex="0"
-            aria-label="Low pass cutoff frequency"
-            aria-valuemin="20"
-            aria-valuemax="500"
-            aria-valuenow="150"
-            title="Drag the cutoff line left/right to adjust low-pass frequency (20 Hz – 500 Hz)"
-          >
-            <canvas id="filter-response-canvas"></canvas>
+        <div id="sound-tile" class="tile-carved tile-carved--stacked audio-tile--sound is-enabled">
+          <button id="toggle-sound-btn" class="btn audio-toggle-btn" aria-pressed="true"><span class="spectrum-toggle-switch" aria-hidden="true"></span><span class="tile-toggle-title">Sound</span></button>
+          <div class="tile-cutout-stack">
+            <div class="segmented-radio segmented-radio--cutout" role="radiogroup" aria-label="Audio output target">
+              <button id="audio-target-speaker-btn" class="segmented-option is-active" role="radio" aria-checked="true">Speaker</button>
+              <button id="audio-target-headset-btn" class="segmented-option" role="radio" aria-checked="false">Headset</button>
+            </div>
+            <div class="tile-cutout-pill">
+              <input type="range" id="volume-slider" min="0" max="100" step="1" value="80" style="--range-pct: 80%;" aria-label="Sound volume">
+              <span class="tile-cutout-val"><span id="volume-val">80</span>%</span>
+            </div>
           </div>
         </div>
 
-        <div class="control-group">
-          <span class="control-label">Q: <span id="filter-q-val">1</span></span>
-          <input type="range" id="filter-q-slider" min="-100" max="100" value="10">
-        </div>
-      </div>
-
-      <div class="row" style="margin-bottom: 15px;">
-        <button id="toggle-lights-btn" class="btn btn-haptic">🌕 Lights</button>
-
-        <div class="control-group">
-          <span class="control-label">Frame rate: <span id="light-frame-rate-val">20 Hz</span></span>
-          <input type="range" id="light-frame-rate-slider" min="1" max="51" step="1" value="20">
-        </div>
-      </div>
-
-      <div class="chart-container">
-        <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.75rem; color: var(--text-sub); margin-bottom: 8px; flex-wrap: wrap; gap: 8px;">
-          <span style="font-weight: 600; letter-spacing: 0.5px;">SPECTRUM &amp; PITCH WATERFALL OVERLAY</span>
-          <div style="display: flex; gap: 14px; align-items: center; font-size: 0.75rem; flex-wrap: wrap;">
-            <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
-              <input type="checkbox" id="toggle-fft-cb" checked>
-              <span style="color: #c084fc;">FFT</span>
-            </label>
-            <span style="display: flex; align-items: center; gap: 6px;">
-              <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
-                <input type="checkbox" id="toggle-beats-cb" checked>
-                <span style="color: #fb923c;">&#9644; Beats &amp; BPM</span>
-              </label>
-              <select id="beat-mode-select" style="font-size: 0.72rem; padding: 2px 6px;">
-                <option value="superflux" selected>SuperFlux + PLL</option>
-                <option value="essentia">Essentia.js</option>
-                <option value="tcn">Beat This! (ONNX)</option>
-              </select>
-            </span>
-            <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
-              <input type="checkbox" id="toggle-swift-f0-cb" checked>
-              <span style="color: #a78bfa;">&#9633; SwiftF0</span>
-            </label>
-            <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
-              <input type="checkbox" id="toggle-harmonic-salience-cb">
-              <span style="color: #34d399;">&#9632; Harmonic Salience</span>
-            </label>
-            <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
-              <input type="checkbox" id="toggle-basic-pitch-cb">
-              <span style="color: #38bdf8;">&#9632; Basic-Pitch</span>
-            </label>
-            <span style="display: flex; align-items: center; gap: 6px;">
-              <label style="display: flex; align-items: center; gap: 4px; cursor: pointer;">
-                <input type="checkbox" id="toggle-pitch-yin-cb">
-                <span style="color: #facc15;">&#9633; PitchYin</span>
-              </label>
-              <select id="pitch-yin-mode-select" style="font-size: 0.72rem; padding: 2px 6px;">
-                <option value="3-band" selected>3-Band</option>
-                <option value="single">Single-Band</option>
-                <option value="bass">Bass Only</option>
-                <option value="mid">Mid Only</option>
-                <option value="high">High Only</option>
-              </select>
-            </span>
+        <div id="haptics-tile" class="tile-carved tile-carved--stacked audio-tile--haptics is-enabled">
+          <button id="toggle-haptic-btn" class="btn audio-toggle-btn" aria-pressed="true"><span class="spectrum-toggle-switch" aria-hidden="true"></span><span class="tile-toggle-title">Haptics</span></button>
+          <div class="tile-cutout-stack">
+            <div
+              class="filter-widget filter-widget--cutout"
+              id="filter-widget"
+              role="slider"
+              tabindex="0"
+              aria-label="Low pass cutoff frequency"
+              aria-valuemin="20"
+              aria-valuemax="500"
+              aria-valuenow="150"
+              title="Haptic Low-Pass Filter: 150 Hz"
+            >
+              <canvas id="filter-response-canvas"></canvas>
+            </div>
+            <div class="tile-cutout-pill">
+              <input type="range" id="haptic-amp-slider" min="0" max="100" step="5" value="50" style="--range-pct: 50%;" aria-label="Haptics intensity">
+              <span class="tile-cutout-val"><span id="haptic-amp-val">50</span>%</span>
+            </div>
           </div>
         </div>
-        <canvas id="spectral-canvas"></canvas>
-        <canvas id="piano-axis-canvas" data-pointer-interactive="true"></canvas>
+
+        <button id="toggle-lights-btn" class="btn audio-toggle-btn audio-tile--lights" aria-pressed="true"><span class="spectrum-toggle-switch" aria-hidden="true"></span><span class="tile-toggle-title">Lights</span></button>
+
+        <!-- Row 2: FFT | Beats | Notes | Frequency -->
+        <label class="spectrum-tile-solo spectrum-tile--fft" for="toggle-fft-cb">
+          <input type="checkbox" id="toggle-fft-cb" class="sr-only" checked>
+          <span class="spectrum-toggle-switch" aria-hidden="true"></span>
+          <span class="spectrum-toggle-label">FFT</span>
+        </label>
+
+        <div class="tile-carved spectrum-tile spectrum-tile--beats">
+          <label class="spectrum-tile-btn" for="toggle-beats-cb">
+            <input type="checkbox" id="toggle-beats-cb" class="sr-only" checked>
+            <span class="spectrum-toggle-switch" aria-hidden="true"></span>
+            <span class="spectrum-toggle-label">Beats</span>
+            <span id="beats-bpm-val" class="spectrum-tile-badge" aria-live="polite"></span>
+          </label>
+          <select id="beat-mode-select" class="spectrum-select-pill" aria-label="Beat detection model">
+            <option value="live-zero" selected>Beat This! Live Zero</option>
+            <option value="superflux">SuperFlux + PLL</option>
+          </select>
+        </div>
+
+        <div class="tile-carved spectrum-tile spectrum-tile--notes">
+          <label class="spectrum-tile-btn" for="toggle-notes-cb">
+            <input type="checkbox" id="toggle-notes-cb" class="sr-only" checked>
+            <span class="spectrum-toggle-switch" aria-hidden="true"></span>
+            <span class="spectrum-toggle-label">Notes</span>
+          </label>
+          <select id="note-mode-select" class="spectrum-select-pill" aria-label="Note detection model">
+            <option value="jit-mpe" selected>JIT-MPE</option>
+            <option value="basic-pitch">Basic Pitch</option>
+            <option value="harmonic-salience">Harmonic Salience</option>
+          </select>
+        </div>
+
+        <div class="tile-carved spectrum-tile spectrum-tile--f0">
+          <label class="spectrum-tile-btn" for="toggle-f0-cb">
+            <input type="checkbox" id="toggle-f0-cb" class="sr-only" checked>
+            <span class="spectrum-toggle-switch" aria-hidden="true"></span>
+            <span class="spectrum-toggle-label">Frequency</span>
+          </label>
+          <select id="f0-mode-select" class="spectrum-select-pill" aria-label="Fundamental frequency model">
+            <option value="swift-f0" selected>SwiftF0</option>
+            <option value="fcpe">FCPE</option>
+            <option value="rmvpe">RMVPE</option>
+          </select>
+        </div>
       </div>
     </div>
 
-    <!-- Motion Inputs Section -->
-    <div class="card" style="border-color: var(--accent);">
-      <div class="card-title">
-        <span>Motion inputs</span>
-      </div>
+    <!-- Transparent scroll-reveal spacer: scrolling down slides the frosted-glass controls block off-screen
+         so the full-screen spectrum & piano keyboard are completely unobstructed. -->
+    <div id="spectral-scroll-slot" class="chart-scroll-slot" hidden></div>
+  </div>
 
-      <div class="orientation-canvas-wrap">
-        <canvas id="orientation-bg-canvas"></canvas>
-        <canvas id="orientation-canvas"></canvas>
-        <canvas id="orientation-hud-canvas"></canvas>
+  <div id="model-download-dialog" class="model-backdrop" role="dialog" aria-modal="true" aria-labelledby="model-dialog-title" hidden>
+    <div class="model-dialog">
+      <div class="model-dialog-header">
+        <h2 id="model-dialog-title">Download Optional AI Model</h2>
+        <span id="model-dialog-size-badge" class="model-size-badge">20.7 MB</span>
+      </div>
+      <p id="model-dialog-desc" class="model-dialog-desc"></p>
+      <p class="model-dialog-meta">
+        <strong>License:</strong> <span id="model-dialog-license"></span><br>
+        Cached locally in your browser after the first download so you won't need to download it again.
+      </p>
+      <div id="model-dialog-progress-wrap" class="model-progress-wrap" hidden>
+        <div class="model-progress-track">
+          <div id="model-dialog-progress-bar" class="model-progress-bar"></div>
+        </div>
+        <div id="model-dialog-progress-text" class="model-progress-text">Starting download…</div>
+      </div>
+      <div id="model-dialog-error" class="model-dialog-error" hidden></div>
+      <div class="model-dialog-actions">
+        <button id="model-dialog-cancel-btn" type="button" class="btn btn-secondary">Cancel</button>
+        <button id="model-dialog-confirm-btn" type="button" class="btn btn-haptic">Download &amp; Enable</button>
       </div>
     </div>
+  </div>
+
+  <div id="app-context-menu" class="context-menu" role="menu" hidden>
+    <button id="ctx-toggle-perf-hud-btn" class="context-menu-item" type="button" role="menuitemcheckbox" aria-checked="false">
+      <span>📊 Performance HUD</span>
+      <span id="ctx-perf-hud-check" class="context-menu-check" aria-hidden="true"></span>
+    </button>
   </div>
 
   <script type="module" src="script.js"></script>

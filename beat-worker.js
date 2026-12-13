@@ -18,14 +18,13 @@ self.onmessage = async (e) => {
   const { action } = e.data;
 
   if (action === 'init') {
-    const { sampleRate, enabled, mode, tcnModelUrl, logmelModelUrl } = e.data;
+    const { sampleRate, enabled, mode, liveZeroModelUrl } = e.data;
     detectorReadyPromise = import('./beat-detector.js').then(({ BeatDetector }) => {
       beatDetector = new BeatDetector({
         sampleRate,
         enabled: enabled ?? true,
-        mode: mode || 'superflux',
-        tcnModelUrl,
-        logmelModelUrl,
+        mode: mode || 'live-zero',
+        liveZeroModelUrl,
         onDrumOnset: (event) => {
           self.postMessage({ type: 'drum-onset', event });
         },

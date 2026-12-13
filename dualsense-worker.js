@@ -76,6 +76,7 @@ let encoderReady = false;
 let audioPort = null;
 let hidDevice = null;
 let initHidGeneration = 0;
+let hidLifecycleQueue = Promise.resolve();
 let imuCalibration = null;
 let inputState = null;
 
@@ -88,7 +89,7 @@ let controls = {
   isLightsEnabled: true,
   currentVolume: 80,
   currentHaptics: 50,
-  currentLightsInterval: 1000 / 20,
+  currentLightsInterval: 0,
   currentTarget: 'speaker',
   framesPerPacket: 1,
   lights: { rgb: [0, 0, 0], playerLights: [0, 0, 0, 0, 0], muteLight: 0 },
@@ -442,75 +443,83 @@ self.onmessage = async (e) => {
 
   if (action === 'init-hid') {
     const gen = ++initHidGeneration;
-    let ok = false;
-    try {
-      if (e.data.controls) {
-        controls = { ...controls, ...e.data.controls };
-      }
-      const devices = (await navigator.hid.getDevices()).filter(isDualSenseBluetooth);
-      if (gen === initHidGeneration && devices.length > 0) {
-        const device = devices[0];
-        if (!device.opened) {
-          await device.open();
+    const nextControls = e.data.controls;
+    hidLifecycleQueue = hidLifecycleQueue.then(async () => {
+      let ok = false;
+      try {
+        if (nextControls) {
+          controls = { ...controls, ...nextControls };
         }
-        if (gen === initHidGeneration && device.opened) {
-          imuCalibration = null;
-          try {
-            const calReport = await device.receiveFeatureReport(0x05);
-            imuCalibration = parseCalibrationReport(calReport);
-          } catch (err) {}
-
-          // Send initial state-report handshake before exposing `hidDevice` to the audio loop,
-          // so audio routing/volume/LEDs initialize cleanly before 0x39 packets arrive.
-          for (let i = 0; i < 3; i++) {
-            if (gen !== initHidGeneration || !device.opened) break;
-            buildStateReport();
-            stateReportReady = false;
-            try {
-              await device.sendReport(STATE_REPORT_ID, stateReportPayload);
-              ++metrics.stateReportsSent;
-            } catch (err) {
-              console.log('Init state report error:', err);
-              break;
-            }
-            await new Promise((r) => setTimeout(r, 30));
+        const devices = (await navigator.hid.getDevices()).filter(isDualSenseBluetooth);
+        if (gen === initHidGeneration && devices.length > 0) {
+          const device = devices[0];
+          if (!device.opened) {
+            await device.open();
           }
-
           if (gen === initHidGeneration && device.opened) {
-            if (hidDevice) {
-              hidDevice.removeEventListener('inputreport', onInputReport);
+            imuCalibration = null;
+            try {
+              const calReport = await device.receiveFeatureReport(0x05);
+              imuCalibration = parseCalibrationReport(calReport);
+            } catch (err) {}
+
+            // Send initial state-report handshake before exposing `hidDevice` to the audio loop,
+            // so audio routing/volume/LEDs initialize cleanly before 0x39 packets arrive.
+            for (let i = 0; i < 3; i++) {
+              if (gen !== initHidGeneration || !device.opened) break;
+              buildStateReport();
+              stateReportReady = false;
+              try {
+                await device.sendReport(STATE_REPORT_ID, stateReportPayload);
+                ++metrics.stateReportsSent;
+              } catch (err) {
+                console.log('Init state report error:', err);
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 30));
             }
-            hidDevice = device;
-            hidDevice.addEventListener('inputreport', onInputReport);
-            ok = true;
+
+            if (gen === initHidGeneration && device.opened) {
+              if (hidDevice) {
+                hidDevice.removeEventListener('inputreport', onInputReport);
+              }
+              hidDevice = device;
+              hidDevice.addEventListener('inputreport', onInputReport);
+              ok = true;
+            }
           }
         }
+      } catch (err) {
+        console.log('init-hid error:', err);
+      } finally {
+        self.postMessage({ status: 'hid-ready', ok });
       }
-    } catch (err) {
-      console.log('init-hid error:', err);
-    } finally {
-      self.postMessage({ status: 'hid-ready', ok });
-    }
+    });
     return;
   }
 
   if (action === 'disconnect-hid') {
     initHidGeneration++;
     stopAudioSendLoop();
-    if (hidDevice) {
-      hidDevice.removeEventListener('inputreport', onInputReport);
-      if (hidDevice.opened) {
-        try {
-          await hidDevice.close();
-        } catch (err) {}
-      }
+    hidLifecycleQueue = hidLifecycleQueue.then(async () => {
+      const oldDevice = hidDevice;
       hidDevice = null;
-    }
-    inputState = null;
-    imuCalibration = null;
-    stateReportReady = false;
-    motionBatch = [];
-    self.postMessage({ status: 'hid-disconnected' });
+      if (oldDevice) {
+        oldDevice.removeEventListener('inputreport', onInputReport);
+        if (oldDevice.opened) {
+          try {
+            await oldDevice.close();
+          } catch (err) {}
+        }
+      }
+      inputState = null;
+      imuCalibration = null;
+      stateReportReady = false;
+      motionBatch = [];
+      lastMotionPostTimestamp = 0;
+      lastStateReportTimestamp = 0;
+      self.postMessage({ status: 'hid-disconnected' });
+    });
     return;
   }
 

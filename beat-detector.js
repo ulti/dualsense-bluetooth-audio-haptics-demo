@@ -2,52 +2,17 @@
  * Real-time Causal Drum Onset & BPM Beat Detector
  *
  * Modes:
+ *  - 'live-zero': Beat This! Live Zero (ISMIR 2026) causal KV-cached ONNX + SCLM (beats + downbeats) + SuperFlux drum onsets
  *  - 'superflux': 3-band SuperFlux + weighted autocorrelation + PLL beat grid (pure JS, ~5ms hop)
- *  - 'essentia':  Essentia.js WASM RhythmExtractor2013 (44.1 kHz sliding buffer) + SuperFlux drum onsets
- *  - 'tcn':       TCN / BeatNet ONNX Runtime Web WASM inference (./model/beatnet.onnx) + SuperFlux drum onsets
  */
+
+import { BeatThisLiveZero } from './beat-this-live.js';
 
 const DRUM_BANDS = [
   { name: 'kick', minHz: 40, maxHz: 150, centerHz: 80, refractorySec: 0.11, floor: 0.8, threshMult: 1.55 },
   { name: 'snare', minHz: 150, maxHz: 450, secMinHz: 2000, secMaxHz: 5500, centerHz: 260, refractorySec: 0.10, floor: 0.7, threshMult: 1.5 },
   { name: 'hat', minHz: 6000, maxHz: 14000, centerHz: 9000, refractorySec: 0.065, floor: 0.5, threshMult: 1.45 },
 ];
-
-function resolveEssentiaWasm(raw) {
-  if (!raw) {
-    if (typeof window !== 'undefined') {
-      if (window.EssentiaWASM && typeof window.EssentiaWASM.EssentiaJS === 'function') return window.EssentiaWASM;
-      if (window.Module && typeof window.Module.EssentiaJS === 'function') return window.Module;
-    }
-    return null;
-  }
-  if (typeof raw.EssentiaJS === 'function') return raw;
-  if (raw.EssentiaWASM && typeof raw.EssentiaWASM.EssentiaJS === 'function') return raw.EssentiaWASM;
-  if (raw.default) {
-    const fromDef = resolveEssentiaWasm(raw.default);
-    if (fromDef && typeof fromDef.EssentiaJS === 'function') return fromDef;
-  }
-  return raw;
-}
-
-async function waitForEssentiaWASM(wasm) {
-  const backend = resolveEssentiaWasm(wasm);
-  if (backend && typeof backend.EssentiaJS === 'function') return backend;
-  return new Promise((resolve) => {
-    let tries = 0;
-    const interval = setInterval(() => {
-      tries++;
-      const candidate = resolveEssentiaWasm(backend || wasm);
-      if (candidate && typeof candidate.EssentiaJS === 'function') {
-        clearInterval(interval);
-        resolve(candidate);
-      } else if (tries > 60) {
-        clearInterval(interval);
-        resolve(candidate);
-      }
-    }, 50);
-  });
-}
 
 function fftInPlace(re, im) {
   const n = re.length;
@@ -89,9 +54,8 @@ export class BeatDetector {
   constructor(options = {}) {
     this.sampleRate = options.sampleRate || 48000;
     this.enabled = options.enabled ?? true;
-    this.mode = options.mode || 'superflux'; // 'superflux' | 'essentia' | 'tcn'
-    this.tcnModelUrl = options.tcnModelUrl || './model/beat_this_small0.onnx';
-    this.logmelModelUrl = options.logmelModelUrl || './model/logmel.onnx';
+    this.mode = options.mode || 'live-zero'; // 'live-zero' | 'superflux'
+    this.liveZeroModelUrl = options.liveZeroModelUrl || './model/beat_this_live_zero.onnx';
     this.onDrumOnset = options.onDrumOnset || null;
     this.onBeatTick = options.onBeatTick || null;
     this.onStatus = options.onStatus || null;
@@ -140,35 +104,13 @@ export class BeatDetector {
     this.lastBpmEvalTime = -10;
     this.bpmEvalIntervalSec = 0.4;
 
-    // Essentia.js RhythmExtractor2013 state (44.1 kHz sliding 6s buffer)
-    this.essentia = null;
-    this._essentiaInitPromise = null;
-    this.essentiaRate = 44100;
-    this.essentiaRatio = this.essentiaRate / this.sampleRate;
-    this.essentiaLen = this.essentiaRate * 6;
-    this.essentiaBuffer = new Float32Array(this.essentiaLen);
-    this.essentiaFilled = 0;
-    this.lastEssentiaEvalTime = -10;
-    this.essentiaEvalIntervalSec = 0.6;
-    this.essentiaScratch = new Float32Array(512);
-
-    // TCN / Beat This! ONNX state (22.05 kHz sliding 4s buffer, 50 fps features via logmel.onnx)
+    // Beat This! Live Zero (ISMIR 2026 causal streaming ONNX + SCLM)
     this.ort = null;
-    this.logmelSession = null;
-    this.tcnSession = null;
-    this.tcnReady = false;
-    this.tcnMissing = false;
-    this.tcnEvaluating = false;
-    this._tcnInitPromise = null;
-    this.tcnRate = 22050;
-    this.tcnRatio = this.tcnRate / this.sampleRate;
-    this.tcnLen = this.tcnRate * 4;
-    this.tcnBuffer = new Float32Array(this.tcnLen);
-    this.tcnFilled = 0;
-    this.lastTcnEvalTime = -10;
-    this.tcnEvalIntervalSec = 0.12;
-    this.tcnScratch = new Float32Array(512);
-    this.tcnLastBeatEmitTime = -10;
+    this.liveZero = null;
+    this.liveZeroReady = false;
+    this.liveZeroMissing = false;
+    this._liveZeroInitPromise = null;
+    this._ortInitPromise = null;
 
     // Shared tempo & PLL state
     this.bpm = 0;
@@ -176,18 +118,15 @@ export class BeatDetector {
     this.nextBeatTime = 0;
     this.lastAudioTime = 0;
 
-    if (this.mode === 'essentia') this.initEssentia();
-    if (this.mode === 'tcn') this.initTcn();
+    if (this.mode === 'live-zero') this.initLiveZero();
   }
 
   async setMode(mode) {
     if (mode === this.mode) return;
     this.mode = mode;
     this.reset();
-    if (mode === 'essentia') {
-      await this.initEssentia();
-    } else if (mode === 'tcn') {
-      await this.initTcn();
+    if (mode === 'live-zero') {
+      await this.initLiveZero();
     } else {
       this._emitStatus('ready');
     }
@@ -199,51 +138,14 @@ export class BeatDetector {
     }
   }
 
-  async initEssentia() {
-    if (this.essentia) {
-      this._emitStatus('ready');
-      return;
-    }
-    if (this._essentiaInitPromise) return this._essentiaInitPromise;
-    this._emitStatus('loading');
-    this._essentiaInitPromise = (async () => {
-      try {
-        const essentiaMod = await import('essentia.js');
-        const essentiaPkg = essentiaMod.default || essentiaMod;
-        const Essentia = essentiaPkg.Essentia || (essentiaPkg.default && essentiaPkg.default.Essentia);
-        const rawEssentiaWASM = essentiaPkg.EssentiaWASM || (essentiaPkg.default && essentiaPkg.default.EssentiaWASM);
-        const wasmBackend = await waitForEssentiaWASM(rawEssentiaWASM);
-        if (Essentia && wasmBackend && typeof wasmBackend.EssentiaJS === 'function') {
-          this.essentia = new Essentia(wasmBackend);
-          this._emitStatus('ready');
-        } else {
-          this._essentiaInitPromise = null;
-          this._emitStatus('error', 'Essentia WASM unavailable');
-        }
-      } catch (err) {
-        this._essentiaInitPromise = null;
-        this._emitStatus('error', err.message || String(err));
-      }
-    })();
-    return this._essentiaInitPromise;
-  }
+  async _ensureOrt() {
+    if (this.ort) return this.ort;
+    if (this._ortInitPromise) return this._ortInitPromise;
+    this._ortInitPromise = (async () => {
+      const ort = await import('onnxruntime-web/wasm');
+      ort.env.wasm.numThreads = 1;
 
-  async initTcn() {
-    if (this.tcnReady) {
-      this._emitStatus('ready');
-      return;
-    }
-    if (this.tcnMissing) {
-      this._emitStatus('model-missing', 'Place beatnet.onnx in public/model/');
-      return;
-    }
-    if (this._tcnInitPromise) return this._tcnInitPromise;
-    this._emitStatus('loading');
-    this._tcnInitPromise = (async () => {
-      try {
-        const ort = await import('onnxruntime-web/wasm');
-        ort.env.wasm.numThreads = 1;
-
+      if (typeof self !== 'undefined' && self.location) {
         const wasmCandidates = ['../ort/', './ort/', '/ort/', './node_modules/onnxruntime-web/dist/'];
         for (const base of wasmCandidates) {
           try {
@@ -256,57 +158,77 @@ export class BeatDetector {
             }
           } catch (_) {}
         }
-        this.ort = ort;
+      }
+      this.ort = ort;
+      return ort;
+    })();
+    return this._ortInitPromise;
+  }
 
-        const fetchModel = async (urls) => {
-          for (const url of urls) {
-            try {
-              const resp = await fetch(url);
-              const contentType = resp.headers.get('content-type') || '';
-              if (resp.ok && !contentType.includes('text/html')) {
-                return new Uint8Array(await resp.arrayBuffer());
-              }
-            } catch (_) {}
-          }
-          return null;
-        };
+  async _fetchFirstModel(urls) {
+    for (const url of urls) {
+      if (!url) continue;
+      try {
+        const resp = await fetch(url);
+        const contentType = resp.headers.get('content-type') || '';
+        if (resp.ok && !contentType.includes('text/html')) {
+          return new Uint8Array(await resp.arrayBuffer());
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
 
-        const modelBytes = await fetchModel([
-          this.tcnModelUrl,
-          './model/beat_this_small0.onnx',
-          './model/beatnet.onnx',
-          '/model/beat_this_small0.onnx',
+  async initLiveZero() {
+    if (this.liveZeroReady) {
+      this._emitStatus('ready');
+      return;
+    }
+    if (this.liveZeroMissing) {
+      this._emitStatus('model-missing', 'Place beat_this_live_zero.onnx in public/model/');
+      return;
+    }
+    if (this._liveZeroInitPromise) return this._liveZeroInitPromise;
+    this._emitStatus('loading');
+    this._liveZeroInitPromise = (async () => {
+      try {
+        const ort = await this._ensureOrt();
+        const modelBytes = await this._fetchFirstModel([
+          this.liveZeroModelUrl,
+          './model/beat_this_live_zero.onnx',
+          '/model/beat_this_live_zero.onnx',
         ]);
 
         if (!modelBytes) {
-          this.tcnMissing = true;
-          this._tcnInitPromise = null;
-          this._emitStatus('model-missing', 'Place beat_this_small0.onnx in public/model/');
+          this.liveZeroMissing = true;
+          this._liveZeroInitPromise = null;
+          this._emitStatus('model-missing', 'Place beat_this_live_zero.onnx in public/model/');
           return;
         }
 
-        const logmelBytes = await fetchModel([
-          this.logmelModelUrl,
-          './model/logmel.onnx',
-          '/model/logmel.onnx',
-        ]);
-        if (logmelBytes) {
-          this.logmelSession = await ort.InferenceSession.create(logmelBytes, {
-            executionProviders: ['wasm'],
-          });
-        }
-
-        this.tcnSession = await ort.InferenceSession.create(modelBytes, {
-          executionProviders: ['wasm'],
+        const engine = new BeatThisLiveZero({
+          sampleRate: this.sampleRate,
+          onBeat: (event) => {
+            if (this.mode !== 'live-zero' || !this.enabled) return;
+            if (event.bpm > 0) this.bpm = event.bpm;
+            this.bpmConfidence = event.confidence || 0;
+            if (this.onBeatTick) {
+              this.onBeatTick(event);
+            }
+          },
         });
-        this.tcnReady = true;
-        this._emitStatus('ready');
+        await engine.init(ort, modelBytes);
+        this.liveZero = engine;
+        this.liveZeroReady = true;
+        if (this.mode === 'live-zero') {
+          this._emitStatus('ready');
+        }
       } catch (err) {
-        this._tcnInitPromise = null;
+        this._liveZeroInitPromise = null;
         this._emitStatus('error', err.message || String(err));
       }
     })();
-    return this._tcnInitPromise;
+    return this._liveZeroInitPromise;
   }
 
   reset() {
@@ -327,38 +249,14 @@ export class BeatDetector {
     this.odfFilled = 0;
     this.lastBpmEvalTime = -10;
 
-    this.essentiaBuffer.fill(0);
-    this.essentiaFilled = 0;
-    this.lastEssentiaEvalTime = -10;
-
-    this.tcnBuffer.fill(0);
-    this.tcnFilled = 0;
-    this.lastTcnEvalTime = -10;
-    this.tcnLastBeatEmitTime = -10;
+    if (this.liveZero) {
+      this.liveZero.reset();
+    }
 
     this.bpm = 0;
     this.bpmConfidence = 0;
     this.nextBeatTime = 0;
     this.lastAudioTime = 0;
-  }
-
-  _appendResampled(samples, ratio, targetBuf, targetLen, scratch, currentFilled) {
-    const outCount = Math.floor(samples.length * ratio);
-    if (outCount <= 0) return currentFilled;
-    if (scratch.length < outCount) {
-      scratch = new Float32Array(outCount);
-    }
-    for (let i = 0; i < outCount; i++) {
-      const srcIdx = i / ratio;
-      const idx0 = Math.floor(srcIdx);
-      const idx1 = Math.min(samples.length - 1, idx0 + 1);
-      const frac = srcIdx - idx0;
-      scratch[i] = samples[idx0] * (1 - frac) + samples[idx1] * frac;
-    }
-    const count = Math.min(outCount, targetLen);
-    targetBuf.copyWithin(0, count);
-    targetBuf.set(scratch.subarray(outCount - count, outCount), targetLen - count);
-    return Math.min(targetLen, currentFilled + count);
   }
 
   processAudio(samples, currentTime) {
@@ -368,14 +266,12 @@ export class BeatDetector {
     const frameDur = n / this.sampleRate;
     const startTime = currentTime - frameDur;
 
-    if (this.mode === 'essentia') {
-      this.essentiaFilled = this._appendResampled(
-        samples, this.essentiaRatio, this.essentiaBuffer, this.essentiaLen, this.essentiaScratch, this.essentiaFilled
-      );
-    } else if (this.mode === 'tcn') {
-      this.tcnFilled = this._appendResampled(
-        samples, this.tcnRatio, this.tcnBuffer, this.tcnLen, this.tcnScratch, this.tcnFilled
-      );
+    if (this.mode === 'live-zero') {
+      if (this.liveZero && this.liveZeroReady) {
+        this.liveZero.pushAudio(samples, currentTime);
+      }
+      this.lastAudioTime = currentTime;
+      return;
     }
 
     for (let i = 0; i < n; i++) {
@@ -483,7 +379,7 @@ export class BeatDetector {
             });
           }
 
-          if ((band.name === 'kick' || band.name === 'snare') && this.bpm > 0 && this.nextBeatTime > 0) {
+          if (this.mode === 'superflux' && (band.name === 'kick' || band.name === 'snare') && this.bpm > 0 && this.nextBeatTime > 0) {
             const period = 60 / this.bpm;
             const err = hopTime - this.nextBeatTime;
             const wrapped = err - Math.round(err / period) * period;
@@ -513,20 +409,10 @@ export class BeatDetector {
         this.lastBpmEvalTime = hopTime;
         this._estimateBpmSuperFlux(hopTime);
       }
-    } else if (this.mode === 'essentia') {
-      if (this.essentia && this.essentiaFilled >= this.essentiaRate * 3 && (hopTime - this.lastEssentiaEvalTime) >= this.essentiaEvalIntervalSec) {
-        this.lastEssentiaEvalTime = hopTime;
-        this._estimateBpmEssentia(hopTime);
-      }
-    } else if (this.mode === 'tcn') {
-      if (this.tcnReady && !this.tcnEvaluating && this.tcnFilled >= this.tcnRate * 2 && (hopTime - this.lastTcnEvalTime) >= this.tcnEvalIntervalSec) {
-        this.lastTcnEvalTime = hopTime;
-        this._evaluateTcn(hopTime);
-      }
     }
 
-    // Emit PLL beat ticks (for superflux & essentia; tcn can also use PLL when BPM is locked)
-    if (this.bpm > 0 && this.bpmConfidence > 0.12) {
+    // Emit PLL beat ticks for superflux (live-zero emits direct SCLM ticks)
+    if (this.mode === 'superflux' && this.bpm > 0 && this.bpmConfidence > 0.12) {
       const period = 60 / this.bpm;
       if (this.nextBeatTime <= 0 || (hopTime - this.nextBeatTime) > period * 2) {
         this.nextBeatTime = hopTime + period * 0.5;
@@ -542,137 +428,6 @@ export class BeatDetector {
         }
         this.nextBeatTime += period;
       }
-    }
-  }
-
-  _estimateBpmEssentia(hopTime) {
-    const len = this.essentiaFilled;
-    const slice = len < this.essentiaLen
-      ? this.essentiaBuffer.subarray(this.essentiaLen - len)
-      : this.essentiaBuffer;
-
-    let audioVec = null;
-    let res = null;
-    try {
-      audioVec = this.essentia.arrayToVector(slice);
-      res = this.essentia.RhythmExtractor2013(audioVec, 208, 'multifeature', 40);
-      const rawBpm = res.bpm || 0;
-      const conf = Math.min(1.0, Math.max(0.15, (res.confidence || 0) / 5.32));
-
-      if (rawBpm >= 45 && rawBpm <= 210) {
-        this.bpmConfidence = conf;
-        this.bpm = this.bpm <= 0 ? rawBpm : this.bpm * 0.7 + rawBpm * 0.3;
-
-        // Align PLL phase to latest detected Essentia beat tick
-        if (res.ticks) {
-          const ticks = this.essentia.vectorToArray(res.ticks);
-          if (ticks.length > 0) {
-            const bufDuration = len / this.essentiaRate;
-            const lastTickTime = (hopTime - bufDuration) + ticks[ticks.length - 1];
-            const period = 60 / this.bpm;
-            let projected = lastTickTime;
-            while (projected <= hopTime - period * 0.25) projected += period;
-            this.nextBeatTime = projected;
-          }
-        }
-      }
-    } catch (err) {
-      console.warn('[BeatDetector] Essentia RhythmExtractor2013 error:', err);
-    } finally {
-      try { if (audioVec) audioVec.delete(); } catch (_) {}
-      try {
-        if (res) {
-          if (res.ticks) res.ticks.delete();
-          if (res.estimates) res.estimates.delete();
-          if (res.bpmIntervals) res.bpmIntervals.delete();
-        }
-      } catch (_) {}
-    }
-  }
-
-  async _evaluateTcn(hopTime) {
-    if (!this.tcnSession || !this.ort) return;
-    this.tcnEvaluating = true;
-    try {
-      const len = this.tcnFilled;
-      const audioSlice = len < this.tcnLen
-        ? this.tcnBuffer.subarray(this.tcnLen - len)
-        : this.tcnBuffer;
-
-      let modelInputTensor;
-      if (this.logmelSession) {
-        const audioCopy = new Float32Array(audioSlice);
-        const lmIn = new this.ort.Tensor('float32', audioCopy, [1, audioCopy.length]);
-        const lmOut = await this.logmelSession.run({ [this.logmelSession.inputNames[0]]: lmIn });
-        modelInputTensor = lmOut[this.logmelSession.outputNames[0]];
-      } else {
-        const inputName = this.tcnSession.inputNames[0];
-        const meta = this.tcnSession.inputMetadata?.[inputName];
-        const dims = meta?.dimensions || [1, len];
-        if (dims.length === 2) {
-          const audioCopy = new Float32Array(audioSlice);
-          modelInputTensor = new this.ort.Tensor('float32', audioCopy, [1, audioCopy.length]);
-        } else {
-          const featBins = typeof dims[2] === 'number' && dims[2] > 0 ? dims[2] : 128;
-          const hop = 441;
-          const nFrames = Math.floor((audioSlice.length - this.fftSize) / hop);
-          const features = new Float32Array(nFrames * featBins);
-          const re = new Float32Array(this.fftSize);
-          const im = new Float32Array(this.fftSize);
-          for (let f = 0; f < nFrames; f++) {
-            const offset = f * hop;
-            for (let i = 0; i < this.fftSize; i++) {
-              re[i] = audioSlice[offset + i] * this.hann[i];
-              im[i] = 0;
-            }
-            fftInPlace(re, im);
-            const rowBase = f * featBins;
-            for (let b = 0; b < featBins; b++) {
-              features[rowBase + b] = Math.log1p(Math.hypot(re[b + 1], im[b + 1]));
-            }
-          }
-          modelInputTensor = new this.ort.Tensor('float32', features, [1, nFrames, featBins]);
-        }
-      }
-
-      const outMap = await this.tcnSession.run({ [this.tcnSession.inputNames[0]]: modelInputTensor });
-      const outTensor = outMap[this.tcnSession.outputNames[0]];
-      const data = outTensor.data;
-      const outDims = outTensor.dims;
-      const stride = outDims.length === 3 ? outDims[2] : 1;
-      const nOut = Math.floor(data.length / stride);
-
-      // Beat This! outputs logits (0.0 logit == 0.5 probability); pick local maxima > 0.0
-      const beatTimes = [];
-      const bufDur = len / this.tcnRate;
-      const startT = hopTime - bufDur;
-      for (let i = 1; i < nOut - 1; i++) {
-        const val = data[i * stride];
-        if (val > 0.0 && val >= data[(i - 1) * stride] && val >= data[(i + 1) * stride]) {
-          beatTimes.push(startT + (i / nOut) * bufDur);
-        }
-      }
-      if (beatTimes.length >= 2) {
-        const intervals = [];
-        for (let i = 1; i < beatTimes.length; i++) {
-          const dt = beatTimes[i] - beatTimes[i - 1];
-          if (dt >= 0.3 && dt <= 1.2) intervals.push(dt);
-        }
-        if (intervals.length > 0) {
-          intervals.sort((a, b) => a - b);
-          const medPeriod = intervals[intervals.length >> 1];
-          const rawBpm = 60 / medPeriod;
-          this.bpm = this.bpm <= 0 ? rawBpm : this.bpm * 0.6 + rawBpm * 0.4;
-          this.bpmConfidence = 0.85;
-          let projected = beatTimes[beatTimes.length - 1];
-          while (projected <= hopTime - medPeriod * 0.25) projected += medPeriod;
-          this.nextBeatTime = projected;
-        }
-      }
-    } catch (err) {
-      console.warn('[BeatDetector] Beat This! / TCN inference error:', err);
-    } finally {
-      this.tcnEvaluating = false;
     }
   }
 

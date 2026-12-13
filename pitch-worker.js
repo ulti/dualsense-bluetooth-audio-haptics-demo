@@ -22,15 +22,13 @@ self.onmessage = async (e) => {
       sampleRate,
       modelUrl,
       swiftF0ModelUrl,
-      enablePitchYin,
+      jitMpeModelUrl,
       enableBasicPitch,
       enableHarmonicSalience,
       enableSwiftF0,
-      yinFrameSize,
-      yinMinFreq,
-      yinMaxFreq,
-      yinBand,
-      yinConfidenceThreshold,
+      enableFcpe,
+      enableRmvpe,
+      enableJitMpe,
       swiftF0ConfidenceThreshold,
     } = e.data;
     detectorReadyPromise = import('./pitch-detector.js').then(({ PitchDetector }) => {
@@ -38,19 +36,14 @@ self.onmessage = async (e) => {
         sampleRate,
         modelUrl,
         swiftF0ModelUrl,
-        enablePitchYin,
+        jitMpeModelUrl,
         enableBasicPitch,
         enableHarmonicSalience,
         enableSwiftF0,
-        yinFrameSize,
-        yinMinFreq,
-        yinMaxFreq,
-        yinBand,
-        yinConfidenceThreshold,
+        enableFcpe,
+        enableRmvpe,
+        enableJitMpe,
         swiftF0ConfidenceThreshold,
-        onPitchYinFrame: (frame) => {
-          self.postMessage({ type: 'pitch-yin-frame', frame });
-        },
         onBasicPitchFrame: (frame) => {
           self.postMessage({ type: 'basic-pitch-frame', frame });
         },
@@ -59,6 +52,15 @@ self.onmessage = async (e) => {
         },
         onSwiftF0Frame: (frame) => {
           self.postMessage({ type: 'swift-f0-frame', frame });
+        },
+        onFcpeFrame: (frame) => {
+          self.postMessage({ type: 'fcpe-frame', frame });
+        },
+        onRmvpeFrame: (frame) => {
+          self.postMessage({ type: 'rmvpe-frame', frame });
+        },
+        onJitMpeFrame: (frame) => {
+          self.postMessage({ type: 'jit-mpe-frame', frame });
         },
       });
     });
@@ -91,16 +93,47 @@ self.onmessage = async (e) => {
       pitchDetector.enableBasicPitch = e.data.enableBasicPitch;
       if (e.data.enableBasicPitch) pitchDetector.initBasicPitch();
     }
-    if (typeof e.data.enablePitchYin === 'boolean') {
-      pitchDetector.enablePitchYin = e.data.enablePitchYin;
-      if (e.data.enablePitchYin) pitchDetector.initEssentia();
-    }
     if (typeof e.data.enableHarmonicSalience === 'boolean') {
       pitchDetector.enableHarmonicSalience = e.data.enableHarmonicSalience;
     }
     if (typeof e.data.enableSwiftF0 === 'boolean') {
       pitchDetector.enableSwiftF0 = e.data.enableSwiftF0;
       if (e.data.enableSwiftF0) pitchDetector.initSwiftF0();
+    }
+    if (typeof e.data.enableFcpe === 'boolean') {
+      pitchDetector.enableFcpe = e.data.enableFcpe;
+      if (!e.data.enableFcpe && pitchDetector.fcpe) pitchDetector.fcpe.reset();
+    }
+    if (typeof e.data.enableRmvpe === 'boolean') {
+      pitchDetector.enableRmvpe = e.data.enableRmvpe;
+      if (!e.data.enableRmvpe && pitchDetector.rmvpe) pitchDetector.rmvpe.reset();
+    }
+    if (typeof e.data.enableJitMpe === 'boolean') {
+      pitchDetector.enableJitMpe = e.data.enableJitMpe;
+      if (e.data.enableJitMpe) {
+        pitchDetector.initJitMpe();
+      } else if (pitchDetector.jitMpe) {
+        pitchDetector.jitMpe.reset();
+      }
+    }
+    return;
+  }
+
+  if (action === 'load-f0-model') {
+    if (detectorReadyPromise) {
+      await detectorReadyPromise;
+    }
+    if (!pitchDetector) return;
+    const { mode, modelBytes } = e.data;
+    try {
+      const provider = await pitchDetector.initMelF0Model(mode, modelBytes);
+      self.postMessage({ type: 'f0-model-ready', mode, provider });
+    } catch (err) {
+      self.postMessage({
+        type: 'f0-model-error',
+        mode,
+        error: err && err.message ? err.message : String(err),
+      });
     }
   }
 };

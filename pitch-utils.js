@@ -3,7 +3,7 @@
  */
 export class NoteVisual {
   constructor({ type, pitchHz, midi, startTime, confidence = 1.0, isOnset = false }) {
-    this.type = type; // 'basic-pitch' | 'pitch-yin'
+    this.type = type; // 'jit-mpe' | 'basic-pitch' | 'harmonic-salience' | 'swift-f0'
     this.pitchHz = pitchHz;
     this.midi = midi;
     this.startTime = startTime;

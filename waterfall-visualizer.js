@@ -5,6 +5,29 @@ const SPECTRO_RGB = Array.from({ length: 256 }, (_, b) => {
   const lum = Math.round(15 + (b / 255) * 125);
   return `rgb(${lum}, ${lum}, ${lum})`;
 });
+// Precomputed 256-stop DullShark logo gradient LUT (ice cyan -> electric sky -> vivid violet -> hot pink)
+const DULLSHARK_FFT_LUT = Array.from({ length: 256 }, (_, idx) => {
+  const t = idx / 255;
+  const stops = [
+    [0.00, [224, 242, 254]],
+    [0.32, [56, 189, 248]],
+    [0.68, [168, 85, 247]],
+    [1.00, [236, 72, 153]],
+  ];
+  for (let i = 0; i < stops.length - 1; i++) {
+    const [t0, c0] = stops[i];
+    const [t1, c1] = stops[i + 1];
+    if (t <= t1 || i === stops.length - 2) {
+      const f = Math.max(0, Math.min(1, (t - t0) / Math.max(1e-6, t1 - t0)));
+      return [
+        c0[0] + (c1[0] - c0[0]) * f,
+        c0[1] + (c1[1] - c0[1]) * f,
+        c0[2] + (c1[2] - c0[2]) * f,
+      ];
+    }
+  }
+  return [236, 72, 153];
+});
 
 export class WaterfallVisualizer {
   constructor({ canvas, ctx, pianoCanvas = null, analyserNode, dataArray, sampleRate = 48000 }) {
@@ -17,37 +40,65 @@ export class WaterfallVisualizer {
     this.sampleRate = sampleRate;
 
     // Configuration
-    this.timeWindow = 3.5; // seconds visible on vertical scroll
+    this.pixelsPerSecond = 220 / 3.5; // constant vertical scroll speed (~62.9 px/s -> 3.5s at 220px)
+    this.soundWaveSpeedPxPerSec = 4500; // rapid acoustic shockwave (~49ms across 220px, ~98ms at 440px)
+    this.spectroHistoryHeight = 1400; // retain ~22s of scrolling history so full-screen scroll immediately reveals recent past
+    this.topClipPx = 0; // pixels occluded at top of canvas by scroll-curtain header
+    this.timeWindow = 3.5; // seconds visible on vertical scroll (scales dynamically with height)
     this.showFft = true;
-    this.showPitchYin = false;
-    this.showBasicPitch = false;
-    this.showHarmonicSalience = false;
-    this.showSwiftF0 = true;
+    this.showNotes = true;
+    this.noteMode = 'jit-mpe'; // 'jit-mpe' | 'basic-pitch' | 'harmonic-salience'
+    this.showF0 = true;
+    this.f0Mode = 'swift-f0'; // 'swift-f0' | 'fcpe' | 'rmvpe'
+    this.f0StaleThresholdSec = 0.35;
     this.showBeats = true;
     this.energy = 0;
 
+    // Adaptive live song-intensity envelopes for continuous HDR color breathing
+    this._intensityFast = 0;
+    this._intensitySlow = 0;
+    this._lastIntensityTime = null;
+    this.songIntensity = 0;
+    this._intensityHistory = []; // { time, intensity } ring for speed-of-sound propagation delay
+
+    // Cached 1D HDR Gaussian falloff sprites for continuous Fundamental Frequency tinting
+    this._pitchPulseSprites = null;
+
     // Note collections
     this.notes = [];
-    this.currentYinNotes = new Map(); // band -> NoteVisual
+    this.currentF0Notes = new Map(); // key -> NoteVisual
     this.activeBasicNotes = new Map(); // midi -> NoteVisual
     this.activeSalienceNotes = new Map(); // midi -> NoteVisual
+    this.activeJitMpeNotes = new Map(); // midi -> NoteVisual
     this.onsets = []; // Active onset flash pulses
     this.drumHits = []; // Scrolling drum onset markers
     this.beats = []; // Scrolling beat gridlines
     this.currentBpm = 0;
     this.bpmConfidence = 0;
-    this.beatMode = 'superflux';
     this.beatStatus = 'ready';
 
     // Render loop state
     this.isRunning = false;
     this.animationFrameId = null;
+    this._lastRenderTime = 0;
 
     // Offscreen scrolling grayscale spectrogram
     this.spectroCanvas = document.createElement('canvas');
     this.spectroCtx = this.spectroCanvas.getContext('2d');
     this.lastSpectroTime = null;
     this.spectroScrollAccum = 0;
+    this._lastRenderTime = 0;
+
+    // Offscreen light-map for combining Notes & Fundamental Frequency before
+    // multiplicative (overlay) highlighting over the grayscale spectrogram
+    this.overlayCanvas = document.createElement('canvas');
+    this.overlayCtx = this.overlayCanvas.getContext('2d');
+
+    // Half-res and quarter-res spectral-masked HDR bloom buffers for optical glare/bleed on beats
+    this.bloomCanvas = document.createElement('canvas');
+    this.bloomCtx = this.bloomCanvas.getContext('2d');
+    this.bloomWideCanvas = document.createElement('canvas');
+    this.bloomWideCtx = this.bloomWideCanvas.getContext('2d');
 
     // Interactive piano axis state
     this.hoveredPianoMidi = null;
@@ -253,6 +304,11 @@ export class WaterfallVisualizer {
     ctx.clearRect(0, 0, width, height);
 
     const { whiteKeys, blackKeys, bh } = this._computePianoLayout(width, height);
+    const sampleDullSharkRgb = (xPos) => {
+      const lutIdx = Math.max(0, Math.min(255, Math.round((xPos / width) * 255)));
+      const [r, g, b] = DULLSHARK_FFT_LUT[lutIdx];
+      return [Math.round(r), Math.round(g), Math.round(b)];
+    };
 
     // Subtle top baseline
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.3)';
@@ -265,9 +321,11 @@ export class WaterfallVisualizer {
     // White key highlights, divider ticks & C octave labels
     for (let i = 0; i < whiteKeys.length; i++) {
       const { midi: m, x0, x1, hasBlackOnLeft } = whiteKeys[i];
+      const isPressed = m === this.pressedPianoMidi;
+      const keyRgb = isPressed ? sampleDullSharkRgb((x0 + x1) * 0.5) : null;
 
-      if (m === this.pressedPianoMidi) {
-        ctx.fillStyle = 'rgba(56, 189, 248, 0.34)';
+      if (isPressed && keyRgb) {
+        ctx.fillStyle = `rgba(${keyRgb[0]}, ${keyRgb[1]}, ${keyRgb[2]}, 0.42)`;
         ctx.fillRect(x0, 1, Math.max(1, x1 - x0), height - 1);
       } else if (m === this.hoveredPianoMidi) {
         ctx.fillStyle = 'rgba(148, 163, 184, 0.16)';
@@ -291,7 +349,9 @@ export class WaterfallVisualizer {
 
       if (m % 12 === 0) {
         const octave = Math.floor(m / 12) - 1;
-        ctx.fillStyle = m === this.pressedPianoMidi ? 'rgba(224, 242, 254, 0.98)' : 'rgba(148, 163, 184, 0.85)';
+        ctx.fillStyle = isPressed && keyRgb
+          ? `rgba(${Math.round(keyRgb[0] + (255 - keyRgb[0]) * 0.55)}, ${Math.round(keyRgb[1] + (255 - keyRgb[1]) * 0.55)}, ${Math.round(keyRgb[2] + (255 - keyRgb[2]) * 0.55)}, 0.98)`
+          : 'rgba(148, 163, 184, 0.85)';
         ctx.font = '500 9px Inter, system-ui, sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'bottom';
@@ -303,21 +363,22 @@ export class WaterfallVisualizer {
     for (const { midi: m, bx, w } of blackKeys) {
       const isPressed = m === this.pressedPianoMidi;
       const isHovered = m === this.hoveredPianoMidi;
+      const keyRgb = isPressed ? sampleDullSharkRgb(bx + w * 0.5) : null;
 
       // Mask any adjacent white-key highlight underneath the black key
       ctx.fillStyle = '#0f111a';
       ctx.fillRect(bx, 0, w, bh);
 
-      if (isPressed) {
-        ctx.fillStyle = 'rgba(56, 189, 248, 0.55)';
+      if (isPressed && keyRgb) {
+        ctx.fillStyle = `rgba(${keyRgb[0]}, ${keyRgb[1]}, ${keyRgb[2]}, 0.62)`;
         ctx.fillRect(bx, 0, w, bh);
       } else if (isHovered) {
         ctx.fillStyle = 'rgba(148, 163, 184, 0.32)';
         ctx.fillRect(bx, 0, w, bh);
       }
 
-      ctx.strokeStyle = isPressed
-        ? 'rgba(125, 211, 252, 0.95)'
+      ctx.strokeStyle = isPressed && keyRgb
+        ? `rgba(${Math.round(keyRgb[0] + (255 - keyRgb[0]) * 0.42)}, ${Math.round(keyRgb[1] + (255 - keyRgb[1]) * 0.42)}, ${Math.round(keyRgb[2] + (255 - keyRgb[2]) * 0.42)}, 0.96)`
         : isHovered
           ? 'rgba(226, 232, 240, 0.7)'
           : 'rgba(148, 163, 184, 0.42)';
@@ -333,29 +394,382 @@ export class WaterfallVisualizer {
   }
 
   /**
+   * Normalized beat strength in [0, 1] so solid beats pulse strongly and
+   * measure-1 downbeats hit full peak brightness.
+   */
+  _getBeatStrength(beat) {
+    if (!beat) return 0;
+    let norm;
+    if (typeof beat.beatLogit === 'number') {
+      // Beat This! Live Zero SCLM threshold is 1.0; solid beats reach ~2.5-5+
+      norm = Math.max(0, Math.min(1, (beat.beatLogit - 0.5) / 3.0));
+    } else {
+      norm = Math.max(0, Math.min(1, ((beat.confidence || 0) - 0.12) / 0.72));
+    }
+    if (beat.isDownbeat) {
+      norm = Math.min(1, norm * 0.65 + 0.4);
+    }
+    return norm;
+  }
+
+  /**
+   * Update continuous song-intensity envelope from live FFT spectrum energy
+   * (with optional external audio energy) so colors breathe constantly with the music.
+   */
+  _updateSongIntensity(now, dt, intensityEnergy = 0) {
+    let rawLevel = 0;
+    if (this.analyserNode && this.dataArray && this.dataArray.length > 0) {
+      const barWidthHz = this.sampleRate / this.analyserNode.fftSize;
+      const minIdx = Math.min(this.analyserNode.frequencyBinCount, Math.round(FREQ_MIN / barWidthHz));
+      const maxIdx = Math.min(this.analyserNode.frequencyBinCount, Math.round(FREQ_MAX / barWidthHz));
+      let sumSq = 0;
+      let count = 0;
+      for (let i = minIdx; i < maxIdx; i++) {
+        const v = this.dataArray[i] / 255;
+        sumSq += v * v;
+        count++;
+      }
+      if (count > 0) {
+        const rms = Math.sqrt(sumSq / count);
+        rawLevel = Math.pow(Math.min(1, rms * 1.45), 0.8);
+      }
+    }
+    if (intensityEnergy > 0) {
+      const extLevel = Math.min(1, intensityEnergy / 18);
+      rawLevel = Math.max(rawLevel, extLevel);
+    }
+
+    const safeDt = Math.max(0.001, Math.min(0.1, dt));
+    const fastTau = rawLevel > this._intensityFast ? 0.028 : 0.135;
+    const fastAlpha = 1 - Math.exp(-safeDt / fastTau);
+    this._intensityFast += (rawLevel - this._intensityFast) * fastAlpha;
+
+    const slowTau = rawLevel > this._intensitySlow ? 1.8 : 2.6;
+    const slowAlpha = 1 - Math.exp(-safeDt / slowTau);
+    this._intensitySlow += (rawLevel - this._intensitySlow) * slowAlpha;
+
+    // Blend absolute loudness (quiet verse vs loud chorus) with dynamic surges (swells/hits)
+    const levelTerm = Math.min(1, this._intensityFast * 1.35);
+    const surgeTerm = this._intensitySlow > 0.025
+      ? Math.max(0, Math.min(1, (this._intensityFast / this._intensitySlow - 0.85) / 0.9))
+      : 0;
+    this.songIntensity = Math.max(0, Math.min(1, 0.62 * levelTerm + 0.38 * surgeTerm));
+    this._intensityHistory.push({ time: now, intensity: this.songIntensity });
+    const cutoff = now - 2.0;
+    while (this._intensityHistory.length > 2 && this._intensityHistory[1].time < cutoff) {
+      this._intensityHistory.shift();
+    }
+  }
+
+  /**
+   * Look up historical song intensity at timestamp `t` (linearly interpolated)
+   * so loudness swells propagate upward at the same acoustic speed as beat flashes.
+   */
+  _getSongIntensityAt(t) {
+    const hist = this._intensityHistory;
+    const len = hist.length;
+    if (len === 0) return this.songIntensity;
+    if (t >= hist[len - 1].time) return hist[len - 1].intensity;
+    if (t <= hist[0].time) return hist[0].intensity;
+    let lo = 0;
+    let hi = len - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (hist[mid].time <= t) lo = mid;
+      else hi = mid;
+    }
+    const a = hist[lo];
+    const b = hist[hi];
+    const span = b.time - a.time;
+    const frac = span > 1e-6 ? (t - a.time) / span : 0;
+    return a.intensity + (b.intensity - a.intensity) * frac;
+  }
+
+  /**
+   * Compute live beat impact + tempo-synced anticipation swell + song intensity
+   * at an effective evaluation time `evalTime` (delayed by distance from the bottom
+   * sound source to emulate the speed of sound across a large audience).
+   */
+  _getLiveMusicalDrive(evalTime) {
+    let impact = 0;
+    let anticipation = 0;
+
+    if (this.showBeats && this.beats.length > 0) {
+      let lastBeat = null;
+      for (let i = this.beats.length - 1; i >= 0; i--) {
+        const beat = this.beats[i];
+        const age = evalTime - beat.time;
+        if (!lastBeat && age >= 0) {
+          lastBeat = beat;
+        }
+        if (age > 1.15) {
+          if (lastBeat) break;
+          continue;
+        }
+        if (age < -0.025) continue;
+        let env = 0;
+        if (age < 0) {
+          env = 1 + age / 0.025;
+        } else {
+          env = Math.exp(-age / 0.36) * (1 - age / 1.15);
+        }
+        if (env > 0) {
+          const val = env * this._getBeatStrength(beat);
+          if (val > impact) impact = val;
+        }
+      }
+
+      // Tempo-synced anticipation: smoothly build glow during the back half of each beat interval
+      if (lastBeat && this.currentBpm >= 45 && this.currentBpm <= 220) {
+        const period = 60 / this.currentBpm;
+        const phase = (evalTime - lastBeat.time) / period;
+        if (phase > 0.58 && phase <= 1.38) {
+          let swell;
+          if (phase <= 1.0) {
+            const u = (phase - 0.58) / 0.42;
+            swell = Math.pow(u, 2.25);
+          } else {
+            // Gracefully release if the beat skips or drops out
+            swell = Math.exp(-(phase - 1.0) * 6.0);
+          }
+          const beatWeight = 0.45 + 0.55 * this._getBeatStrength(lastBeat);
+          anticipation = Math.max(0, Math.min(1, swell * beatWeight));
+        }
+      }
+    }
+
+    const intensity = this._getSongIntensityAt(evalTime);
+    // Continuous base drive from song intensity + anticipation swell (reaches ~0.58 just before beat)
+    const continuousDrive = Math.min(0.62, intensity * 0.30 + anticipation * (0.24 + 0.14 * intensity));
+    // Overall normalized pulse for secondary UI accents (baseline onset flashes, alpha lift)
+    const totalDrive = Math.max(0, Math.min(1, continuousDrive + impact * (1 - continuousDrive * 0.52)));
+
+    return { impact, anticipation, intensity, continuousDrive, totalDrive };
+  }
+
+  /**
+   * Precompute a vertical lookup table of musical drive across y = [0..height],
+   * delaying each row by `(height - y) / soundWaveSpeedPxPerSec` so flashes roll
+   * upward from the bottom sound source like sound waves crossing a stadium crowd.
+   */
+  _buildAcousticDriveProfile(now, height) {
+    const safeH = Math.max(1, height);
+    const steps = Math.max(16, Math.min(80, Math.ceil(safeH / 8)));
+    const speed = Math.max(120, this.soundWaveSpeedPxPerSec || 1050);
+    const rows = new Array(steps + 1);
+    for (let i = 0; i <= steps; i++) {
+      const y = (i / steps) * safeH;
+      const delaySec = Math.max(0, safeH - y) / speed;
+      rows[i] = this._getLiveMusicalDrive(now - delaySec);
+    }
+    const sampleAtY = (y) => {
+      const clamped = Math.max(0, Math.min(safeH, y));
+      const f = (clamped / safeH) * steps;
+      const i0 = Math.floor(f);
+      const i1 = Math.min(steps, i0 + 1);
+      const t = f - i0;
+      const a = rows[i0];
+      if (t <= 1e-4 || i0 === i1) return a;
+      const b = rows[i1];
+      return {
+        impact: a.impact + (b.impact - a.impact) * t,
+        anticipation: a.anticipation + (b.anticipation - a.anticipation) * t,
+        intensity: a.intensity + (b.intensity - a.intensity) * t,
+        continuousDrive: a.continuousDrive + (b.continuousDrive - a.continuousDrive) * t,
+        totalDrive: a.totalDrive + (b.totalDrive - a.totalDrive) * t,
+      };
+    };
+    return { rows, steps, height: safeH, bottom: rows[steps], sampleAtY };
+  }
+
+  /**
+   * Physically-inspired HDR exposure + sensor-saturation tone mapper.
+   * Scales a linear-light base chromaticity by an exponential exposure multiplier, adds subtle
+   * high-exposure sensor channel crosstalk/bleed, applies photographic shoulder compression
+   * (1 - exp(-L)), and encodes to sRGB gamma. Strong light naturally clips primary channels first
+   * and blows out into a searing white-hot core at peak exposure.
+   */
+  _hdrSensorRgb(exposure, baseRgb) {
+    const satFactor = exposure / (exposure + 6.5);
+    const bleed = 0.014 * exposure * satFactor * satFactor;
+    const invGamma = 1 / 2.2;
+    const out = [0, 0, 0];
+    for (let c = 0; c < 3; c++) {
+      const lin = exposure * baseRgb[c] + bleed;
+      const compressed = 1 - Math.exp(-Math.max(0, lin));
+      out[c] = Math.round(Math.pow(Math.max(0, Math.min(1, compressed)), invGamma) * 255);
+    }
+    return out;
+  }
+
+  /**
+   * Bright vivid green HDR colormap for discrete Notes.
+   * Stays bright emerald-green off-beat, breathes with song intensity & beat anticipation,
+   * and drives into HDR white-hot sensor saturation (with green chromatic bloom) on beat hits.
+   */
+  _noteRgba(driveState, confidence = 0.75) {
+    const detStrength = Math.max(0, Math.min(1, (confidence - 0.30) / 0.65));
+    const impactHeat = driveState.impact * (0.25 + 0.75 * Math.pow(detStrength, 1.2));
+    const drive = Math.max(0, Math.min(1, driveState.continuousDrive * (0.55 + 0.45 * detStrength) + impactHeat * 0.78));
+    const exposure = Math.pow(2, 0.9 + drive * 4.5);
+    const [r, g, b] = this._hdrSensorRgb(exposure, [0.012, 1.0, 0.14]);
+    const baseAlpha = Math.min(0.92, 0.58 + 0.34 * confidence);
+    const alpha = Math.min(1.0, baseAlpha + drive * (1.0 - baseAlpha));
+    return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+  }
+
+  /**
+   * Lazily build 32 quantized 1D HDR Gaussian sprites for Continuous Fundamental Frequency.
+   * Evaluates local sensor exposure (exposure * Gaussian(z)) at every pixel across [-3 sigma, +3 sigma],
+   * keeping the outer halo bright electric magenta while the exact center blows out white-hot
+   * on peak song swells and beat impacts.
+   */
+  _getPitchPulseSprite(drive) {
+    const levels = 32;
+    if (!this._pitchPulseSprites) {
+      this._pitchPulseSprites = new Array(levels);
+      const w = 128;
+      const edge = Math.exp(-4.5);
+      const invSpan = 1 / (1 - edge);
+      const magentaBase = [1.0, 0.014, 0.64];
+      for (let lvl = 0; lvl < levels; lvl++) {
+        const p = lvl / (levels - 1);
+        const peakExposure = Math.pow(2, 0.9 + p * 4.6);
+        const sprite = document.createElement('canvas');
+        sprite.width = w;
+        sprite.height = 1;
+        const sCtx = sprite.getContext('2d');
+        if (sCtx) {
+          const img = sCtx.createImageData(w, 1);
+          const data = img.data;
+          // Optical bloom subtly widens alpha shoulder at higher HDR drive while still hitting 0 at +/-3 sigma
+          const alphaGamma = 0.92 - 0.26 * p;
+          for (let i = 0; i < w; i++) {
+            const u = ((i + 0.5) / w) * 2 - 1;
+            const z = u * 3.0;
+            const raw = Math.exp(-0.5 * z * z);
+            const g = Math.max(0, (raw - edge) * invSpan);
+            // Keep outer halo vivid magenta even where Gaussian weight is modest, while core overexposes
+            const localExposure = Math.max(1.7, peakExposure * Math.pow(g, 1.15));
+            const [r, gc, b] = this._hdrSensorRgb(localExposure, magentaBase);
+            const o = i * 4;
+            data[o] = r;
+            data[o + 1] = gc;
+            data[o + 2] = b;
+            data[o + 3] = Math.round(Math.pow(g, alphaGamma) * 255);
+          }
+          sCtx.putImageData(img, 0, 0);
+        }
+        this._pitchPulseSprites[lvl] = sprite;
+      }
+    }
+    const idx = Math.max(0, Math.min(levels - 1, Math.round(drive * (levels - 1))));
+    return this._pitchPulseSprites[idx];
+  }
+
+  /**
+   * Trace a smooth quadratic-midpoint spline through pitch contour samples so
+   * vibrato, pitch bends, and slides read cleanly without frame-step staircase jitter.
+   */
+  _traceSmoothContour(ctx, samples) {
+    if (!samples || samples.length < 2) return;
+    ctx.beginPath();
+    ctx.moveTo(samples[0].x, samples[0].y);
+    if (samples.length === 2) {
+      ctx.lineTo(samples[1].x, samples[1].y);
+      return;
+    }
+    for (let i = 1; i < samples.length - 1; i++) {
+      const midX = 0.5 * (samples[i].x + samples[i + 1].x);
+      const midY = 0.5 * (samples[i].y + samples[i + 1].y);
+      ctx.quadraticCurveTo(samples[i].x, samples[i].y, midX, midY);
+    }
+    const last = samples[samples.length - 1];
+    ctx.lineTo(last.x, last.y);
+  }
+
+  _finalizeActiveMap(map, fallbackTime = null) {
+    for (const note of map.values()) {
+      if (note && note.endTime === null) {
+        note.endTime = note.lastSeenTime ?? fallbackTime ?? this._lastRenderTime ?? note.startTime;
+      }
+    }
+    map.clear();
+  }
+
+  _finalizeOpenNotesOfTypes(types) {
+    const typeSet = new Set(types);
+    for (const note of this.notes) {
+      if (note && note.endTime === null && typeSet.has(note.type)) {
+        note.endTime = note.lastSeenTime ?? this._lastRenderTime ?? note.startTime;
+      }
+    }
+  }
+
+  setNoteMode(enabled, mode) {
+    const modeChanged = Boolean(mode) && mode !== this.noteMode;
+    this.showNotes = Boolean(enabled);
+    if (mode) this.noteMode = mode;
+    if (!this.showNotes || modeChanged) {
+      this._finalizeActiveMap(this.activeBasicNotes);
+      this._finalizeActiveMap(this.activeSalienceNotes);
+      this._finalizeActiveMap(this.activeJitMpeNotes);
+      this._finalizeOpenNotesOfTypes(['jit-mpe', 'basic-pitch', 'harmonic-salience']);
+      if (modeChanged) {
+        this.notes = this.notes.filter(
+          (n) => n.type !== 'jit-mpe' && n.type !== 'basic-pitch' && n.type !== 'harmonic-salience'
+        );
+      }
+    }
+  }
+
+  setF0Mode(enabled, mode) {
+    const modeChanged = Boolean(mode) && mode !== this.f0Mode;
+    this.showF0 = Boolean(enabled);
+    if (mode) this.f0Mode = mode;
+    if (!this.showF0 || modeChanged) {
+      this._finalizeActiveMap(this.currentF0Notes);
+      this._finalizeOpenNotesOfTypes(['swift-f0', 'fcpe', 'rmvpe']);
+      if (modeChanged) {
+        this.notes = this.notes.filter(
+          (n) => n.type !== 'swift-f0' && n.type !== 'fcpe' && n.type !== 'rmvpe'
+        );
+      }
+    }
+  }
+
+  /**
    * Handle SwiftF0 frame event
    */
   handleSwiftF0Frame(frame) {
-    if (!this.showSwiftF0) return;
+    if (!this.showF0 || this.f0Mode !== 'swift-f0') return;
     this._handleMonoFrame(frame, 'swift-f0', 'swift-f0');
   }
 
   /**
-   * Handle PitchYin frame event (per-band: 'bass' | 'mid' | 'high' | 'single')
+   * Handle FCPE frame event
    */
-  handlePitchYinFrame(frame) {
-    if (!this.showPitchYin) return;
-    this._handleMonoFrame(frame, 'pitch-yin', frame.band || 'mid');
+  handleFcpeFrame(frame) {
+    if (!this.showF0 || this.f0Mode !== 'fcpe') return;
+    this._handleMonoFrame(frame, 'fcpe', 'fcpe');
+  }
+
+  /**
+   * Handle RMVPE frame event
+   */
+  handleRmvpeFrame(frame) {
+    if (!this.showF0 || this.f0Mode !== 'rmvpe') return;
+    this._handleMonoFrame(frame, 'rmvpe', 'rmvpe');
   }
 
   _handleMonoFrame(frame, type, key) {
     const now = frame.time;
-    const current = this.currentYinNotes.get(key) || null;
+    const current = this.currentF0Notes.get(key) || null;
 
     if (frame.isSilent || frame.pitchHz <= 0) {
       if (current) {
         current.endTime = now;
-        this.currentYinNotes.delete(key);
+        this.currentF0Notes.delete(key);
       }
       return;
     }
@@ -368,7 +782,7 @@ export class WaterfallVisualizer {
       }
 
       current.endTime = now;
-      this.currentYinNotes.delete(key);
+      this.currentF0Notes.delete(key);
     }
 
     const note = new NoteVisual({
@@ -381,7 +795,7 @@ export class WaterfallVisualizer {
     });
     note.band = key;
     this.notes.push(note);
-    this.currentYinNotes.set(key, note);
+    this.currentF0Notes.set(key, note);
 
     if (frame.isOnset) {
       this.triggerOnset(type, frame.pitchHz, frame.midi, now);
@@ -392,7 +806,7 @@ export class WaterfallVisualizer {
    * Handle BasicPitch frame event
    */
   handleBasicPitchFrame(frame) {
-    if (!this.showBasicPitch) return;
+    if (!this.showNotes || this.noteMode !== 'basic-pitch') return;
     this._handlePolyFrame(frame, 'basic-pitch', this.activeBasicNotes);
   }
 
@@ -400,8 +814,16 @@ export class WaterfallVisualizer {
    * Handle Harmonic Salience frame event
    */
   handleHarmonicSalienceFrame(frame) {
-    if (!this.showHarmonicSalience) return;
+    if (!this.showNotes || this.noteMode !== 'harmonic-salience') return;
     this._handlePolyFrame(frame, 'harmonic-salience', this.activeSalienceNotes);
+  }
+
+  /**
+   * Handle JIT-MPE polyphonic multi-pitch frame event
+   */
+  handleJitMpeFrame(frame) {
+    if (!this.showNotes || this.noteMode !== 'jit-mpe') return;
+    this._handlePolyFrame(frame, 'jit-mpe', this.activeJitMpeNotes);
   }
 
   _handlePolyFrame(frame, type, activeMap) {
@@ -475,7 +897,7 @@ export class WaterfallVisualizer {
    * Handle drum onset event from beat-worker
    */
   handleDrumOnset(event) {
-    if (!this.showBeats || !event) return;
+    if (!this.showBeats || this.beatMode !== 'superflux' || !event) return;
     this.drumHits.push(event);
   }
 
@@ -496,7 +918,12 @@ export class WaterfallVisualizer {
    * Handle beat detector status updates
    */
   handleBeatStatus({ mode, status }) {
-    if (mode) this.beatMode = mode;
+    if (mode) {
+      if (mode !== 'superflux') {
+        this.drumHits = [];
+      }
+      this.beatMode = mode;
+    }
     if (status) this.beatStatus = status;
   }
 
@@ -505,21 +932,36 @@ export class WaterfallVisualizer {
    */
   clear() {
     this.notes = [];
-    this.currentYinNotes.clear();
+    this.currentF0Notes.clear();
     this.activeBasicNotes.clear();
     this.activeSalienceNotes.clear();
+    this.activeJitMpeNotes.clear();
     this.onsets = [];
     this.drumHits = [];
     this.beats = [];
     this.currentBpm = 0;
     this.bpmConfidence = 0;
-    this.beatMode = 'superflux';
     this.beatStatus = 'ready';
     this.lastSpectroTime = null;
     this.spectroScrollAccum = 0;
+    this._lastRenderTime = 0;
+    this._intensityFast = 0;
+    this._intensitySlow = 0;
+    this._lastIntensityTime = null;
+    this.songIntensity = 0;
+    this._intensityHistory = [];
     if (this.spectroCtx && this.spectroCanvas.width > 0 && this.spectroCanvas.height > 0) {
       this.spectroCtx.fillStyle = 'rgb(15, 18, 30)';
       this.spectroCtx.fillRect(0, 0, this.spectroCanvas.width, this.spectroCanvas.height);
+    }
+    if (this.overlayCtx && this.overlayCanvas.width > 0 && this.overlayCanvas.height > 0) {
+      this.overlayCtx.clearRect(0, 0, this.overlayCanvas.width, this.overlayCanvas.height);
+    }
+    if (this.bloomCtx && this.bloomCanvas.width > 0 && this.bloomCanvas.height > 0) {
+      this.bloomCtx.clearRect(0, 0, this.bloomCanvas.width, this.bloomCanvas.height);
+    }
+    if (this.bloomWideCtx && this.bloomWideCanvas.width > 0 && this.bloomWideCanvas.height > 0) {
+      this.bloomWideCtx.clearRect(0, 0, this.bloomWideCanvas.width, this.bloomWideCanvas.height);
     }
   }
 
@@ -544,6 +986,7 @@ export class WaterfallVisualizer {
   render(currentAudioTime, intensityEnergy = 1.0) {
     const width = this.canvas.clientWidth;
     const height = this.canvas.clientHeight;
+    if (width <= 0 || height <= 0) return;
 
     if (this.canvas.width !== width || this.canvas.height !== height) {
       this.canvas.width = width;
@@ -551,7 +994,15 @@ export class WaterfallVisualizer {
       this.renderPianoAxis();
     }
 
+    // Scale visible history duration proportionally to vertical height (constant px/sec scroll speed)
+    if (height > 0) {
+      this.timeWindow = height / this.pixelsPerSecond;
+    }
+    const targetSpectroH = Math.max(height, this.spectroHistoryHeight);
+    const retentionWindow = targetSpectroH / this.pixelsPerSecond;
+
     const now = currentAudioTime;
+    this._lastRenderTime = now;
     const ctx = this.ctx;
 
     // 1. Background clear
@@ -559,31 +1010,51 @@ export class WaterfallVisualizer {
     ctx.fillRect(0, 0, width, height);
 
     // 1b. Scrolling Grayscale Spectrogram (behind FFT bars and pitch waterfall)
+    //     Stored in a taller history buffer (targetSpectroH) anchored at the bottom so
+    //     dragging the display taller immediately reveals recent spectrogram history without stretching.
     if (this.analyserNode && this.dataArray) {
       this.analyserNode.getByteFrequencyData(this.dataArray);
 
-      if (this.spectroCanvas.width !== width || this.spectroCanvas.height !== height) {
+      if (this.spectroCanvas.width !== width || this.spectroCanvas.height < targetSpectroH) {
+        const oldW = this.spectroCanvas.width;
+        const oldH = this.spectroCanvas.height;
+        let prevCopy = null;
+        if (oldW > 0 && oldH > 0) {
+          prevCopy = document.createElement('canvas');
+          prevCopy.width = oldW;
+          prevCopy.height = oldH;
+          const pCtx = prevCopy.getContext('2d');
+          if (pCtx) {
+            pCtx.drawImage(this.spectroCanvas, 0, 0);
+          }
+        }
         this.spectroCanvas.width = width;
-        this.spectroCanvas.height = height;
+        this.spectroCanvas.height = targetSpectroH;
         this.spectroCtx.fillStyle = 'rgb(15, 18, 30)';
-        this.spectroCtx.fillRect(0, 0, width, height);
-        this.lastSpectroTime = now;
-        this.spectroScrollAccum = 0;
+        this.spectroCtx.fillRect(0, 0, width, targetSpectroH);
+        if (prevCopy) {
+          // Anchor existing history to the bottom (now) at 1:1 vertical pixel scale
+          this.spectroCtx.drawImage(prevCopy, 0, 0, oldW, oldH, 0, targetSpectroH - oldH, width, oldH);
+        } else {
+          this.lastSpectroTime = now;
+          this.spectroScrollAccum = 0;
+        }
       }
 
+      const spectroH = this.spectroCanvas.height;
       if (this.lastSpectroTime === null) {
         this.lastSpectroTime = now;
       }
       const elapsed = Math.max(0, Math.min(0.2, now - this.lastSpectroTime));
       this.lastSpectroTime = now;
-      this.spectroScrollAccum += (elapsed / this.timeWindow) * height;
+      this.spectroScrollAccum += elapsed * this.pixelsPerSecond;
 
       const shift = Math.floor(this.spectroScrollAccum);
       if (shift >= 1) {
         this.spectroScrollAccum -= shift;
         const sCtx = this.spectroCtx;
-        if (shift < height) {
-          sCtx.drawImage(this.spectroCanvas, 0, shift, width, height - shift, 0, 0, width, height - shift);
+        if (shift < spectroH) {
+          sCtx.drawImage(this.spectroCanvas, 0, shift, width, spectroH - shift, 0, 0, width, spectroH - shift);
         }
 
         const barWidthHz = this.sampleRate / this.analyserNode.fftSize;
@@ -591,7 +1062,7 @@ export class WaterfallVisualizer {
         const maxIndex = Math.min(this.analyserNode.frequencyBinCount, Math.round(FREQ_MAX / barWidthHz));
 
         sCtx.fillStyle = 'rgb(15, 18, 30)';
-        sCtx.fillRect(0, height - shift, width, shift);
+        sCtx.fillRect(0, spectroH - shift, width, shift);
 
         let x = 0;
         let peakByte = 0;
@@ -602,7 +1073,7 @@ export class WaterfallVisualizer {
           if (nextX > x || i === maxIndex - 1) {
             if (peakByte > 2) {
               sCtx.fillStyle = SPECTRO_RGB[peakByte];
-              sCtx.fillRect(x, height - shift, Math.max(1, nextX - x), shift);
+              sCtx.fillRect(x, spectroH - shift, Math.max(1, nextX - x), shift);
             }
             x = nextX;
             peakByte = 0;
@@ -610,10 +1081,273 @@ export class WaterfallVisualizer {
         }
       }
 
-      ctx.drawImage(this.spectroCanvas, 0, 0, width, height);
+      // Blit only the visible bottom `height` rows (most recent `this.timeWindow` seconds)
+      if (this.spectroCanvas.width > 0 && this.spectroCanvas.height > 0) {
+        ctx.drawImage(this.spectroCanvas, 0, spectroH - height, width, height, 0, 0, width, height);
+      }
     }
 
-    // 2. LAYER 1: FFT Spectrum Bars (1/3 height, amplitude-proportional transparency)
+    // Finalize stale continuous F0 notes if detector frames stop arriving or lag
+    const staleThresholdSec = this.f0StaleThresholdSec || 0.35;
+    for (const [key, f0Note] of this.currentF0Notes.entries()) {
+      const lastSeen = f0Note.lastSeenTime ?? f0Note.startTime;
+      if (now - lastSeen > staleThresholdSec) {
+        f0Note.endTime = lastSeen;
+        this.currentF0Notes.delete(key);
+      }
+    }
+
+    // Finalize stale polyphonic notes if a detector stops emitting frames
+    const polyStaleSec = 0.65;
+    for (const activeMap of [this.activeBasicNotes, this.activeSalienceNotes, this.activeJitMpeNotes]) {
+      for (const [midi, polyNote] of activeMap.entries()) {
+        const lastSeen = polyNote.lastSeenTime ?? polyNote.startTime;
+        if (now - lastSeen > polyStaleSec) {
+          polyNote.endTime = lastSeen;
+          activeMap.delete(midi);
+        }
+      }
+    }
+
+    // Prune notes, beats & drum hits to the full retention buffer so dragging taller reveals recent history
+    this.notes = this.notes.filter((note) => {
+      const noteEnd = note.endTime ?? now;
+      return (now - noteEnd) <= retentionWindow;
+    });
+    this.beats = this.beats.filter((b) => (now - b.time) <= retentionWindow);
+    this.drumHits = this.drumHits.filter((h) => (now - h.time) <= retentionWindow);
+
+    // Update continuous song-intensity envelope (driven by live FFT + optional audio energy)
+    const intensityDt = this._lastIntensityTime === null ? 0.016 : Math.max(0.001, Math.min(0.1, now - this._lastIntensityTime));
+    this._lastIntensityTime = now;
+    this._updateSongIntensity(now, intensityDt, intensityEnergy);
+
+    // 2. LAYER 1: Multiplicative HDR Highlighting over the Spectrogram
+    //    Compose Notes (bright green) and Fundamental Frequency (bright magenta) onto an
+    //    offscreen light-map so overlapping layers add cleanly instead of darkening each other,
+    //    then composite over the grayscale spectrogram with 'overlay' (2 * spectro * color
+    //    across the spectrogram's 0.06..0.55 range). Beat/intensity flashes propagate upward
+    //    from the bottom eruption line at `soundWaveSpeedPxPerSec` like sound crossing an arena.
+    const driveProfile = this._buildAcousticDriveProfile(now, height);
+    const driveState = driveProfile.bottom;
+    const f0Contours = [];
+
+    if ((this.showNotes || this.showF0) && this.overlayCtx) {
+      if (this.overlayCanvas.width !== width || this.overlayCanvas.height !== height) {
+        this.overlayCanvas.width = width;
+        this.overlayCanvas.height = height;
+      }
+      const oCtx = this.overlayCtx;
+      oCtx.clearRect(0, 0, width, height);
+      oCtx.save();
+      oCtx.globalCompositeOperation = 'screen';
+
+      if (this.showNotes) {
+        const activeNoteType = this.noteMode;
+
+        for (const note of this.notes) {
+          if (note.type !== activeNoteType) continue;
+          if (now - (note.endTime ?? now) > this.timeWindow) continue;
+
+          const bounds = midiToXBounds(note.midi, width);
+          const rawYTop = this.timeToY(note.startTime, now, height);
+          const rawYBottom = this.timeToY(note.endTime ?? now, now, height);
+          const yTop = Math.max(0, rawYTop);
+          const yBottom = Math.min(height, Math.max(rawYBottom, rawYTop + 2));
+          const noteHeight = yBottom - yTop;
+          if (noteHeight <= 0.25) continue;
+
+          if (noteHeight <= 10) {
+            oCtx.fillStyle = this._noteRgba(driveProfile.sampleAtY(0.5 * (yTop + yBottom)), note.confidence);
+          } else {
+            const stops = Math.max(2, Math.min(24, Math.ceil(noteHeight / 12)));
+            const grad = oCtx.createLinearGradient(0, yTop, 0, yBottom);
+            for (let s = 0; s <= stops; s++) {
+              const frac = s / stops;
+              const ySample = yTop + frac * noteHeight;
+              grad.addColorStop(frac, this._noteRgba(driveProfile.sampleAtY(ySample), note.confidence));
+            }
+            oCtx.fillStyle = grad;
+          }
+          oCtx.fillRect(bounds.x, yTop, bounds.width, noteHeight);
+        }
+      }
+
+      if (this.showF0) {
+        const expectedF0Type = this.f0Mode;
+        // Use source-over so the magenta Gaussian distribution wins cleanly over green Notes
+        // right at the pitch peak (instead of adding green + magenta into flat gray)
+        oCtx.globalCompositeOperation = 'source-over';
+
+        for (const note of this.notes) {
+          if (note.type !== expectedF0Type) continue;
+
+          const points = note.points;
+          if (!points || points.length === 0) continue;
+
+          const pruneCutoff = now - retentionWindow;
+          while (points.length > 2 && points[1].time < pruneCutoff) {
+            points.shift();
+          }
+          if (now - (note.endTime ?? now) > this.timeWindow) continue;
+
+          const samples = [];
+          let confSum = 0;
+          for (let i = 0; i < points.length; i++) {
+            const pt = points[i];
+            const y = this.timeToY(pt.time, now, height);
+            const x = freqToX(pt.pitchHz, width);
+            const fLeft = pt.pitchHz * Math.pow(2, -0.5 / 12);
+            const fRight = pt.pitchHz * Math.pow(2, 0.5 / 12);
+            const semitoneW = Math.max(6, freqToX(fRight, width) - freqToX(fLeft, width));
+            const conf = pt.confidence ?? note.confidence ?? 0.8;
+            confSum += conf;
+            samples.push({
+              x,
+              y,
+              halfSpread: Math.max(8, semitoneW * 0.95),
+              conf,
+            });
+          }
+
+          if (note.endTime === null) {
+            const last = samples[samples.length - 1];
+            samples.push({ x: last.x, y: height, halfSpread: last.halfSpread, conf: last.conf });
+          } else if (samples.length === 1) {
+            const first = samples[0];
+            const endY = this.timeToY(note.endTime, now, height);
+            samples.push({
+              x: first.x,
+              y: Math.max(endY, first.y + 3),
+              halfSpread: first.halfSpread,
+              conf: first.conf,
+            });
+          }
+
+          const meanConf = points.length > 0 ? confSum / points.length : (note.confidence ?? 0.8);
+          f0Contours.push({
+            samples,
+            conf: meanConf,
+            isActive: note.endTime === null,
+          });
+
+          for (let i = 1; i < samples.length; i++) {
+            const s0 = samples[i - 1];
+            const s1 = samples[i];
+            const dy = s1.y - s0.y;
+            if (dy <= 0.1) continue;
+            const dx = Math.abs(s1.x - s0.x);
+            const steps = (dx > 2.5 || dy > 10)
+              ? Math.min(20, Math.ceil(Math.max(dx / 2.5, dy / 10)))
+              : 1;
+            const stepH = dy / steps;
+
+            const segConf = 0.5 * (s0.conf + s1.conf);
+            const detStrength = Math.max(0, Math.min(1, (segConf - 0.40) / 0.55));
+            const baseAlpha = Math.min(0.95, 0.70 + 0.25 * segConf);
+
+            for (let s = 0; s < steps; s++) {
+              const frac = (s + 0.5) / steps;
+              const xc = s0.x + (s1.x - s0.x) * frac;
+              const hs = s0.halfSpread + (s1.halfSpread - s0.halfSpread) * frac;
+              const y0 = s0.y + s * stepH;
+              const localDrive = driveProfile.sampleAtY(y0 + 0.5 * stepH);
+              const segImpact = localDrive.impact * (0.28 + 0.72 * detStrength);
+              const segDrive = Math.max(
+                0,
+                Math.min(1, localDrive.continuousDrive * (0.60 + 0.40 * detStrength) + segImpact * 0.78)
+              );
+              const sprite = this._getPitchPulseSprite(segDrive);
+              oCtx.globalAlpha = Math.min(1.0, baseAlpha + segDrive * (1.0 - baseAlpha));
+              oCtx.drawImage(sprite, xc - hs, y0, hs * 2, Math.max(1, stepH + 0.5));
+            }
+          }
+        }
+      }
+
+      oCtx.restore();
+
+      // 2a. Crisp multiplicative highlight directly over the grayscale spectrogram
+      ctx.save();
+      ctx.globalCompositeOperation = 'overlay';
+      ctx.drawImage(this.overlayCanvas, 0, 0);
+      ctx.restore();
+
+      // 2b. Spectral-masked HDR core boost + optical bloom/bleed (propagates upward with the sound wave)
+      if (this.bloomCtx && this.bloomWideCtx && this.spectroCanvas.width > 0 && this.spectroCanvas.height > 0) {
+        const bw = Math.max(1, Math.ceil(width / 2));
+        const bh = Math.max(1, Math.ceil(height / 2));
+        if (this.bloomCanvas.width !== bw || this.bloomCanvas.height !== bh) {
+          this.bloomCanvas.width = bw;
+          this.bloomCanvas.height = bh;
+        }
+        const bCtx = this.bloomCtx;
+        bCtx.save();
+        bCtx.clearRect(0, 0, bw, bh);
+        // Crush empty dark spectrogram floor (rgb(15,18,30)) to 0 while lifting real spectral ridges
+        const spectroSy = Math.max(0, this.spectroCanvas.height - height);
+        bCtx.filter = 'contrast(1.48) brightness(1.95)';
+        bCtx.drawImage(this.spectroCanvas, 0, spectroSy, width, height, 0, 0, bw, bh);
+        bCtx.filter = 'none';
+        // Mask strictly to detected Notes & Fundamental Frequency shapes
+        bCtx.globalCompositeOperation = 'destination-in';
+        bCtx.drawImage(this.overlayCanvas, 0, 0, bw, bh);
+        // Multiply by the HDR green / magenta / white-hot note light-map
+        bCtx.globalCompositeOperation = 'multiply';
+        bCtx.drawImage(this.overlayCanvas, 0, 0, bw, bh);
+        // Modulate vertically by the speed-of-sound wavefront so HDR bloom physically sweeps upward
+        const waveGrad = bCtx.createLinearGradient(0, 0, 0, bh);
+        let peakBloom = 0;
+        for (let i = 0; i <= driveProfile.steps; i++) {
+          const d = driveProfile.rows[i];
+          const bd = Math.max(0, Math.min(1, d.continuousDrive * 0.65 + d.impact * 0.92));
+          if (bd > peakBloom) peakBloom = bd;
+          const gain = Math.min(1.0, 0.20 + 0.80 * Math.pow(bd, 1.1));
+          waveGrad.addColorStop(i / driveProfile.steps, `rgba(255, 255, 255, ${gain.toFixed(3)})`);
+        }
+        bCtx.globalCompositeOperation = 'destination-in';
+        bCtx.fillStyle = waveGrad;
+        bCtx.fillRect(0, 0, bw, bh);
+        bCtx.restore();
+
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+
+        // Crisp HDR core push: drives highlighted spectral ridges to white where the wavefront passes
+        ctx.globalAlpha = 1.0;
+        ctx.drawImage(this.bloomCanvas, 0, 0, width, height);
+
+        // Tight inner optical glare (sensor charge bleed right around the moving wavefront)
+        ctx.globalAlpha = 0.90;
+        ctx.filter = 'blur(4px)';
+        ctx.drawImage(this.bloomCanvas, 0, 0, width, height);
+        ctx.filter = 'none';
+
+        // Wide atmospheric optical halo (quarter-res blur -> ~24px soft glare bleed on beat wavefront)
+        if (peakBloom > 0.04) {
+          const qw = Math.max(1, Math.ceil(width / 4));
+          const qh = Math.max(1, Math.ceil(height / 4));
+          if (this.bloomWideCanvas.width !== qw || this.bloomWideCanvas.height !== qh) {
+            this.bloomWideCanvas.width = qw;
+            this.bloomWideCanvas.height = qh;
+          }
+          const wCtx = this.bloomWideCtx;
+          wCtx.save();
+          wCtx.clearRect(0, 0, qw, qh);
+          wCtx.filter = 'blur(5px)';
+          wCtx.drawImage(this.bloomCanvas, 0, 0, qw, qh);
+          wCtx.filter = 'none';
+          wCtx.restore();
+
+          ctx.globalAlpha = Math.min(0.88, 0.12 + 0.76 * Math.pow(peakBloom, 0.75));
+          ctx.drawImage(this.bloomWideCanvas, 0, 0, width, height);
+        }
+
+        ctx.restore();
+      }
+    }
+
+    // 3. LAYER 2: FFT Spectrum Bars (1/3 height, amplitude-proportional transparency)
     if (this.showFft && this.analyserNode && this.dataArray) {
       const barWidthHz = this.sampleRate / this.analyserNode.fftSize;
       const minIndex = Math.min(this.analyserNode.frequencyBinCount, Math.round(FREQ_MIN / barWidthHz));
@@ -622,9 +1356,8 @@ export class WaterfallVisualizer {
       this.energy += intensityEnergy;
       this.energy *= 0.9;
 
-      const coldR = 48, coldG = 25, coldB = 52;
-      const hotR = 140, hotG = 42, hotB = 115;
-      const maxBarHeight = height / 3;
+      const maxBarHeight = Math.min(120, height / 3);
+      const invW = 1 / Math.max(1, width);
       let x = 0;
       let peakByte = 0;
 
@@ -634,18 +1367,22 @@ export class WaterfallVisualizer {
         const nextX = Math.round(Math.log10((i + 1) * barWidthHz / FREQ_MIN) * width / LOG_DENOM);
         if (nextX > x || i === maxIndex - 1) {
           if (peakByte > 0) {
+            const barW = Math.max(1, nextX - x);
             const rawAmp = peakByte / 255;
             const barHeight = rawAmp * maxBarHeight;
-            const intensity = rawAmp * (this.energy / 20);
+            const intensity = Math.max(0, Math.min(1, rawAmp * (this.energy / 20)));
 
-            const r = Math.round(Math.sqrt(0.5 * (hotR * hotR * intensity + coldR * coldR * (1 - intensity))));
-            const g = Math.round(Math.sqrt(0.5 * (hotG * hotG * intensity + coldG * coldG * (1 - intensity))));
-            const b = Math.round(Math.sqrt(0.5 * (hotB * hotB * intensity + coldB * coldB * (1 - intensity))));
+            const lutIdx = Math.max(0, Math.min(255, Math.round(((x + barW * 0.5) * invW) * 255)));
+            const [baseR, baseG, baseB] = DULLSHARK_FFT_LUT[lutIdx];
+            // Scale smoothly from subdued deep gradient tint at low intensity to vivid DullShark glow at high intensity
+            const gain = Math.sqrt(0.08 + 0.76 * intensity);
+            const r = Math.min(255, Math.round(baseR * gain));
+            const g = Math.min(255, Math.round(baseG * gain));
+            const b = Math.min(255, Math.round(baseB * gain));
 
-            // More transparent at lower amplitudes, with boosted overall opacity
             const alpha = Math.min(1.0, Math.pow(rawAmp, 0.55) * 0.95).toFixed(3);
             ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha})`;
-            ctx.fillRect(x, height - barHeight, Math.max(1, nextX - x), barHeight);
+            ctx.fillRect(x, height - barHeight, barW, barHeight);
           }
           x = nextX;
           peakByte = 0;
@@ -653,280 +1390,196 @@ export class WaterfallVisualizer {
       }
     }
 
-    // Finalize stale PitchYin notes if detector frames stop arriving or lag
-    const staleThresholdSec = 0.35;
-    for (const [band, yinNote] of this.currentYinNotes.entries()) {
-      const lastSeen = yinNote.lastSeenTime ?? yinNote.startTime;
-      if (now - lastSeen > staleThresholdSec) {
-        yinNote.endTime = lastSeen;
-        this.currentYinNotes.delete(band);
-      }
-    }
-
-    // Prune expired notes that have scrolled past Y = 0
-    this.notes = this.notes.filter((note) => {
-      const noteEnd = note.endTime ?? now;
-      return (now - noteEnd) <= this.timeWindow;
-    });
-
-    // 3. LAYER 2: Polyphonic Notes (BasicPitch & Harmonic Salience)
-    if (this.showBasicPitch || this.showHarmonicSalience) {
-      for (const note of this.notes) {
-        const isBasic = note.type === 'basic-pitch' && this.showBasicPitch;
-        const isSalience = note.type === 'harmonic-salience' && this.showHarmonicSalience;
-        if (!isBasic && !isSalience) continue;
-
-        const bounds = midiToXBounds(note.midi, width);
-        const yTop = this.timeToY(note.startTime, now, height);
-        const yBottom = this.timeToY(note.endTime ?? now, now, height);
-        const noteHeight = Math.max(2, yBottom - yTop);
-
-        const alpha = Math.min(0.85, 0.45 + 0.4 * note.confidence);
-        if (isSalience) {
-          ctx.fillStyle = `rgba(52, 211, 153, ${alpha})`;
-          ctx.fillRect(bounds.x, yTop, bounds.width, noteHeight);
-          ctx.strokeStyle = `rgba(110, 231, 183, ${Math.min(1.0, alpha + 0.2)})`;
-        } else {
-          ctx.fillStyle = `rgba(0, 204, 255, ${alpha})`;
-          ctx.fillRect(bounds.x, yTop, bounds.width, noteHeight);
-          ctx.strokeStyle = `rgba(130, 235, 255, ${Math.min(1.0, alpha + 0.2)})`;
-        }
-        ctx.lineWidth = 1;
-        ctx.strokeRect(bounds.x, yTop, bounds.width, noteHeight);
-      }
-    }
-
-    // 4. LAYER 3: Monophonic Notes (PitchYin & SwiftF0 Contoured Ribbons)
-    if (this.showPitchYin || this.showSwiftF0) {
-      for (const note of this.notes) {
-        const isYin = note.type === 'pitch-yin' && this.showPitchYin;
-        const isSwift = note.type === 'swift-f0' && this.showSwiftF0;
-        if (!isYin && !isSwift) continue;
-
-        const points = note.points;
-        if (!points || points.length === 0) continue;
-
-        // Prune off-screen points older than visible time horizon
-        const cutoffTime = now - this.timeWindow;
-        while (points.length > 2 && points[1].time < cutoffTime) {
-          points.shift();
-        }
-
-        // Build list of display vertices: { xLeft, xRight, xCenter, y }
-        const vertices = [];
-        for (let i = 0; i < points.length; i++) {
-          const pt = points[i];
-          const y = this.timeToY(pt.time, now, height);
-          const xCenter = freqToX(pt.pitchHz, width);
-          const fLeft = pt.pitchHz * Math.pow(2, -0.5 / 12);
-          const fRight = pt.pitchHz * Math.pow(2, 0.5 / 12);
-          const semitoneW = Math.max(8, freqToX(fRight, width) - freqToX(fLeft, width));
-          const halfW = semitoneW / 2;
-          vertices.push({
-            xCenter,
-            xLeft: Math.round(xCenter - halfW),
-            xRight: Math.round(xCenter + halfW),
-            y
-          });
-        }
-
-        // If note is still sustaining/active, extend to the eruption baseline (now)
-        if (note.endTime === null) {
-          const lastPt = points[points.length - 1];
-          const yNow = height; // timeToY(now, now, height)
-          const xCenter = freqToX(lastPt.pitchHz, width);
-          const fLeft = lastPt.pitchHz * Math.pow(2, -0.5 / 12);
-          const fRight = lastPt.pitchHz * Math.pow(2, 0.5 / 12);
-          const semitoneW = Math.max(8, freqToX(fRight, width) - freqToX(fLeft, width));
-          const halfW = semitoneW / 2;
-          vertices.push({
-            xCenter,
-            xLeft: Math.round(xCenter - halfW),
-            xRight: Math.round(xCenter + halfW),
-            y: yNow
-          });
-        } else if (vertices.length === 1) {
-          // Note ended quickly with only 1 sample: extend to note.endTime or min height
-          const endY = this.timeToY(note.endTime, now, height);
-          const first = vertices[0];
-          vertices.push({
-            xCenter: first.xCenter,
-            xLeft: first.xLeft,
-            xRight: first.xRight,
-            y: Math.max(endY, first.y + 3)
-          });
-        }
-
-        // Ensure minimum visual height so rapid notes remain visible
-        const firstV = vertices[0];
-        const lastV = vertices[vertices.length - 1];
-        if (lastV.y - firstV.y < 3) {
-          firstV.y = lastV.y - 3;
-        }
-
-        // Trace contoured hollow ribbon
-        ctx.beginPath();
-        // Down the left edge
-        ctx.moveTo(vertices[0].xLeft, vertices[0].y);
-        for (let i = 1; i < vertices.length; i++) {
-          ctx.lineTo(vertices[i].xLeft, vertices[i].y);
-        }
-        // Across bottom edge to right
-        ctx.lineTo(vertices[vertices.length - 1].xRight, vertices[vertices.length - 1].y);
-        // Up the right edge
-        for (let i = vertices.length - 2; i >= 0; i--) {
-          ctx.lineTo(vertices[i].xRight, vertices[i].y);
-        }
-        // Close top edge back to start
-        ctx.closePath();
-
-        const bandColors = {
-          bass: { stroke: '#fb923c', spine: 'rgba(253, 186, 116, 0.75)' },
-          mid: { stroke: '#ffd700', spine: 'rgba(255, 245, 180, 0.75)' },
-          high: { stroke: '#f472b6', spine: 'rgba(249, 168, 212, 0.75)' },
-          'swift-f0': { stroke: '#a78bfa', spine: 'rgba(221, 214, 254, 0.85)' },
-        };
-        const palette = bandColors[note.band] || bandColors.mid;
-
-        ctx.strokeStyle = palette.stroke;
-        ctx.lineWidth = 2.0;
-        ctx.stroke();
-
-        // Delicate center pitch trajectory spine
-        if (vertices.length > 1) {
-          ctx.beginPath();
-          ctx.moveTo(vertices[0].xCenter, vertices[0].y);
-          for (let i = 1; i < vertices.length; i++) {
-            ctx.lineTo(vertices[i].xCenter, vertices[i].y);
-          }
-          ctx.strokeStyle = palette.spine;
-          ctx.lineWidth = 1.0;
-          ctx.stroke();
-        }
-      }
-    }
-
-    // 5. LAYER 4: Note Onset Attack Flashes
+    // 4. LAYER 3: Soft Note / Pitch Onset Flashes at Eruption Baseline
     const activeOnsets = [];
     for (const onset of this.onsets) {
       const age = now - onset.time;
       if (age < onset.duration) {
         activeOnsets.push(onset);
         const progress = age / onset.duration;
-        const flashAlpha = (1 - progress);
+        const onsetDrive = Math.max(0.32, driveState.totalDrive);
+        const flashAlpha = (1 - progress) * (0.52 + 0.44 * onsetDrive);
 
-        if (onset.type === 'basic-pitch') {
+        if (this.showNotes && onset.type === this.noteMode) {
           const bounds = midiToXBounds(onset.midi, width);
-          // Bright cyan flare at eruption line
-          ctx.fillStyle = `rgba(200, 245, 255, ${flashAlpha})`;
-          ctx.fillRect(bounds.x - 2, height - 6, bounds.width + 4, 6);
-        } else if (onset.type === 'harmonic-salience') {
-          const bounds = midiToXBounds(onset.midi, width);
-          // Bright emerald flare at eruption line
-          ctx.fillStyle = `rgba(167, 243, 208, ${flashAlpha})`;
-          ctx.fillRect(bounds.x - 2, height - 6, bounds.width + 4, 6);
-        } else if (onset.type === 'pitch-yin' || onset.type === 'swift-f0') {
+          const [r, g, b] = this._hdrSensorRgb(Math.pow(2, 0.9 + onsetDrive * 5.5), [0.012, 1.0, 0.14]);
+          ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${flashAlpha.toFixed(3)})`;
+          ctx.fillRect(bounds.x, height - 5, bounds.width, 5);
+        } else if (this.showF0 && onset.type === this.f0Mode) {
           const xCenter = freqToX(onset.pitchHz, width);
-          ctx.fillStyle = onset.type === 'swift-f0'
-            ? `rgba(221, 214, 254, ${flashAlpha})`
-            : `rgba(255, 255, 180, ${flashAlpha})`;
-          ctx.beginPath();
-          ctx.arc(xCenter, height - 3, 5 * (1 - progress * 0.5), 0, Math.PI * 2);
-          ctx.fill();
+          const sprite = this._getPitchPulseSprite(onsetDrive);
+          ctx.save();
+          ctx.globalCompositeOperation = 'screen';
+          ctx.globalAlpha = flashAlpha;
+          ctx.drawImage(sprite, xCenter - 16, height - 6, 32, 6);
+          ctx.restore();
         }
       }
     }
     this.onsets = activeOnsets;
 
-    // 6. LAYER 5: Beat Gridlines, Drum Hits & BPM Badge
-    this.beats = this.beats.filter((b) => (now - b.time) <= this.timeWindow);
-    this.drumHits = this.drumHits.filter((h) => (now - h.time) <= this.timeWindow);
-
+    // 5. LAYER 4: Beat Gridlines, Drum Hits & BPM Badge
     if (this.showBeats) {
-      // Scrolling horizontal beat gridlines
+      // Scrolling horizontal beat & downbeat gridlines
       for (const beat of this.beats) {
         const age = now - beat.time;
-        if (age < 0) continue;
+        if (age < 0 || age > this.timeWindow) continue;
         const y = this.timeToY(beat.time, now, height);
         const fade = Math.max(0.08, 1 - age / this.timeWindow);
-        ctx.strokeStyle = `rgba(255, 255, 255, ${(0.28 * fade).toFixed(3)})`;
-        ctx.lineWidth = age < 0.1 ? 2 : 1;
+        const isDownbeat = Boolean(beat.isDownbeat);
+
+        if (isDownbeat) {
+          ctx.strokeStyle = `rgba(251, 191, 36, ${(0.72 * fade).toFixed(3)})`;
+          ctx.lineWidth = age < 0.12 ? 3 : 2;
+        } else {
+          ctx.strokeStyle = `rgba(255, 255, 255, ${(0.28 * fade).toFixed(3)})`;
+          ctx.lineWidth = age < 0.1 ? 2 : 1;
+        }
         ctx.beginPath();
         ctx.moveTo(0, y);
         ctx.lineTo(width, y);
         ctx.stroke();
 
-        // Subtle baseline pulse on beat arrival
+        // Subtle baseline pulse on beat arrival (stronger gold pulse on downbeat)
         if (age < 0.14) {
-          const pulseAlpha = (1 - age / 0.14) * 0.22;
-          ctx.fillStyle = `rgba(255, 255, 255, ${pulseAlpha.toFixed(3)})`;
-          ctx.fillRect(0, height - 4, width, 4);
+          const pulseAlpha = (1 - age / 0.14) * (isDownbeat ? 0.45 : 0.22);
+          ctx.fillStyle = isDownbeat
+            ? `rgba(251, 191, 36, ${pulseAlpha.toFixed(3)})`
+            : `rgba(255, 255, 255, ${pulseAlpha.toFixed(3)})`;
+          ctx.fillRect(0, height - (isDownbeat ? 6 : 4), width, isDownbeat ? 6 : 4);
         }
       }
 
-      // Scrolling drum onset markers (Kick / Snare / Hat)
-      const drumStyles = {
-        kick: { fill: '249, 115, 22', label: 'K' },   // orange
-        snare: { fill: '251, 191, 36', label: 'S' },  // amber
-        hat: { fill: '226, 232, 240', label: 'H' },   // slate-white
-      };
-      for (const hit of this.drumHits) {
-        const age = now - hit.time;
-        if (age < 0) continue;
-        const y = this.timeToY(hit.time, now, height);
-        const x0 = Math.max(0, freqToX(hit.minHz, width));
-        const x1 = Math.min(width, freqToX(hit.maxHz, width));
-        const bandW = Math.max(10, x1 - x0);
-        const style = drumStyles[hit.band] || drumStyles.kick;
-        const alpha = Math.max(0.15, (1 - age / this.timeWindow) * (0.55 + 0.45 * hit.strength));
+      // Scrolling drum onset markers (Kick / Snare / Hat — SuperFlux mode only)
+      if (this.beatMode === 'superflux') {
+        const drumStyles = {
+          kick: { fill: '249, 115, 22', label: 'K' },   // orange
+          snare: { fill: '251, 191, 36', label: 'S' },  // amber
+          hat: { fill: '226, 232, 240', label: 'H' },   // slate-white
+        };
+        for (const hit of this.drumHits) {
+          const age = now - hit.time;
+          if (age < 0 || age > this.timeWindow) continue;
+          const y = this.timeToY(hit.time, now, height);
+          const x0 = Math.max(0, freqToX(hit.minHz, width));
+          const x1 = Math.min(width, freqToX(hit.maxHz, width));
+          const bandW = Math.max(10, x1 - x0);
+          const style = drumStyles[hit.band] || drumStyles.kick;
+          const alpha = Math.max(0.15, (1 - age / this.timeWindow) * (0.55 + 0.45 * hit.strength));
 
-        ctx.fillStyle = `rgba(${style.fill}, ${alpha.toFixed(3)})`;
-        ctx.fillRect(x0, y - 2, bandW, 4);
+          ctx.fillStyle = `rgba(${style.fill}, ${alpha.toFixed(3)})`;
+          ctx.fillRect(x0, y - 2, bandW, 4);
 
-        // Bright attack flare at eruption baseline
-        if (age < 0.16) {
-          const flareAlpha = (1 - age / 0.16) * 0.85;
-          ctx.fillStyle = `rgba(${style.fill}, ${flareAlpha.toFixed(3)})`;
-          ctx.fillRect(x0, height - 8, bandW, 8);
+          // Bright attack flare at eruption baseline
+          if (age < 0.16) {
+            const flareAlpha = (1 - age / 0.16) * 0.85;
+            ctx.fillStyle = `rgba(${style.fill}, ${flareAlpha.toFixed(3)})`;
+            ctx.fillRect(x0, height - 8, bandW, 8);
+          }
         }
       }
+    }
 
-      // Live BPM Badge (top-right)
-      const modeTag = this.beatMode === 'essentia' ? 'ESS' : (this.beatMode === 'tcn' ? 'TCN' : 'SF');
-      let bpmText = '';
-      if (this.beatStatus === 'model-missing') {
-        bpmText = `${modeTag}: no beatnet.onnx`;
-      } else if (this.beatStatus === 'loading') {
-        bpmText = `${modeTag}: loading…`;
-      } else if (this.currentBpm > 0) {
-        bpmText = `${Math.round(this.currentBpm)} BPM · ${modeTag}`;
-      }
-      if (bpmText) {
-        ctx.save();
-        ctx.font = '600 11px Inter, system-ui, sans-serif';
-        const textW = ctx.measureText(bpmText).width;
-        const padX = 8;
-        const boxW = textW + padX * 2;
-        const boxH = 20;
-        const bx = width - boxW - 10;
-        const by = 10;
+    // 6. LAYER 5: Crisp HDR Pitch Contour Spine on top of Notes, Bloom, FFT & Beats
+    //    Rides down the exact continuous Fundamental Frequency path with vertical acoustic-wave
+    //    gradients so the white-hot flash physically travels up the pitch contour from the bottom.
+    if (this.showF0 && f0Contours.length > 0) {
+      const magentaBase = [1.0, 0.014, 0.64];
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
 
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
-        ctx.strokeStyle = this.beatStatus === 'model-missing'
-          ? 'rgba(248, 113, 113, 0.65)'
-          : 'rgba(249, 115, 22, 0.55)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.roundRect(bx, by, boxW, boxH, 4);
-        ctx.fill();
+      const computeTraceDrive = (d, detStrength) => Math.max(
+        0,
+        Math.min(1, d.continuousDrive * (0.60 + 0.40 * detStrength) + d.impact * (0.30 + 0.70 * detStrength) * 0.85)
+      );
+
+      for (const trace of f0Contours) {
+        const { samples, conf, isActive } = trace;
+        if (samples.length < 2) continue;
+
+        let minY = height;
+        let maxY = 0;
+        for (let i = 0; i < samples.length; i++) {
+          const sy = samples[i].y;
+          if (sy < minY) minY = sy;
+          if (sy > maxY) maxY = sy;
+        }
+        minY = Math.max(0, minY);
+        maxY = Math.min(height, maxY);
+        const spanY = maxY - minY;
+
+        const detStrength = Math.max(0, Math.min(1, (conf - 0.40) / 0.55));
+        const confAlpha = Math.min(1.0, 0.65 + 0.35 * detStrength);
+
+        let outerStyle;
+        let innerStyle;
+        let peakDrive = 0;
+        if (spanY <= 10) {
+          const td = computeTraceDrive(driveProfile.sampleAtY(0.5 * (minY + maxY)), detStrength);
+          peakDrive = td;
+          const [mr, mg, mb] = this._hdrSensorRgb(Math.pow(2, 1.35 + td * 2.8), magentaBase);
+          const [cr, cg, cb] = this._hdrSensorRgb(Math.pow(2, 2.5 + td * 3.8), magentaBase);
+          outerStyle = `rgba(${mr}, ${mg}, ${mb}, ${(0.92 * confAlpha).toFixed(3)})`;
+          innerStyle = `rgba(${cr}, ${cg}, ${cb}, ${(0.88 + 0.12 * td).toFixed(3)})`;
+        } else {
+          const stops = Math.max(2, Math.min(24, Math.ceil(spanY / 12)));
+          const outerGrad = ctx.createLinearGradient(0, minY, 0, maxY);
+          const innerGrad = ctx.createLinearGradient(0, minY, 0, maxY);
+          for (let s = 0; s <= stops; s++) {
+            const frac = s / stops;
+            const ySample = minY + frac * spanY;
+            const td = computeTraceDrive(driveProfile.sampleAtY(ySample), detStrength);
+            if (td > peakDrive) peakDrive = td;
+            const [mr, mg, mb] = this._hdrSensorRgb(Math.pow(2, 1.35 + td * 2.8), magentaBase);
+            const [cr, cg, cb] = this._hdrSensorRgb(Math.pow(2, 2.5 + td * 3.8), magentaBase);
+            outerGrad.addColorStop(frac, `rgba(${mr}, ${mg}, ${mb}, ${(0.92 * confAlpha).toFixed(3)})`);
+            innerGrad.addColorStop(frac, `rgba(${cr}, ${cg}, ${cb}, ${(0.88 + 0.12 * td).toFixed(3)})`);
+          }
+          outerStyle = outerGrad;
+          innerStyle = innerGrad;
+        }
+
+        // 1) Dark separation halo: keeps the pitch curve legible over bright green notes & bloom
+        this._traceSmoothContour(ctx, samples);
+        ctx.strokeStyle = `rgba(14, 5, 22, ${(0.58 * confAlpha).toFixed(3)})`;
+        ctx.lineWidth = 4.6;
         ctx.stroke();
 
-        ctx.fillStyle = this.beatStatus === 'model-missing' ? '#fca5a5' : '#fdba74';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(bpmText, bx + boxW / 2, by + boxH / 2 + 0.5);
-        ctx.restore();
+        // 2) Vivid electric-magenta outer contour stroke
+        this._traceSmoothContour(ctx, samples);
+        ctx.strokeStyle = outerStyle;
+        ctx.lineWidth = 2.4 + 0.85 * peakDrive;
+        ctx.stroke();
+
+        // 3) Razor-sharp bright inner filament (glowing pink off-beat -> searing white on wavefront)
+        this._traceSmoothContour(ctx, samples);
+        ctx.strokeStyle = innerStyle;
+        ctx.lineWidth = 1.1 + 0.35 * peakDrive;
+        ctx.stroke();
+
+        // 4) Live glowing pitch anchor bead at the tip (delayed by its Y distance from bottom)
+        if (isActive) {
+          const tip = samples[samples.length - 1];
+          const tipDrive = computeTraceDrive(driveProfile.sampleAtY(tip.y), detStrength);
+          const [mr, mg, mb] = this._hdrSensorRgb(Math.pow(2, 1.35 + tipDrive * 2.8), magentaBase);
+          const [cr, cg, cb] = this._hdrSensorRgb(Math.pow(2, 2.5 + tipDrive * 3.8), magentaBase);
+          const radius = 3.2 + 1.6 * tipDrive;
+          ctx.save();
+          ctx.globalCompositeOperation = 'lighter';
+          const grad = ctx.createRadialGradient(tip.x, tip.y - 2, 0, tip.x, tip.y - 2, radius * 2.6);
+          grad.addColorStop(0, `rgba(${cr}, ${cg}, ${cb}, 0.95)`);
+          grad.addColorStop(0.45, `rgba(${mr}, ${mg}, ${mb}, 0.55)`);
+          grad.addColorStop(1, `rgba(${mr}, ${mg}, ${mb}, 0)`);
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.arc(tip.x, tip.y - 2, radius * 2.6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
       }
+
+      ctx.restore();
     }
 
     // 7. LAYER 6: Eruption Baseline (Current Time Anchor)

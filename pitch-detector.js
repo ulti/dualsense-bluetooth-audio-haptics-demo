@@ -1,99 +1,40 @@
 import { NoteVisual, FREQ_MIN, FREQ_MAX, LOG_DENOM, freqToX, midiToHz, hzToMidi, midiToXBounds } from './pitch-utils.js';
+import { JitMpeEngine } from './jit-mpe.js';
+import { MelF0Engine } from './mel-f0-engine.js';
 
 export { NoteVisual, FREQ_MIN, FREQ_MAX, LOG_DENOM, freqToX, midiToHz, hzToMidi, midiToXBounds };
 
-function resolveEssentiaWasm(raw) {
-  if (!raw) {
-    if (typeof window !== 'undefined') {
-      if (window.EssentiaWASM && typeof window.EssentiaWASM.EssentiaJS === 'function') return window.EssentiaWASM;
-      if (window.Module && typeof window.Module.EssentiaJS === 'function') return window.Module;
-    }
-    return null;
-  }
-  if (typeof raw.EssentiaJS === 'function') return raw;
-  if (raw.EssentiaWASM && typeof raw.EssentiaWASM.EssentiaJS === 'function') return raw.EssentiaWASM;
-  if (raw.default) {
-    const fromDef = resolveEssentiaWasm(raw.default);
-    if (fromDef && typeof fromDef.EssentiaJS === 'function') return fromDef;
-  }
-  if (typeof window !== 'undefined') {
-    if (window.EssentiaWASM && typeof window.EssentiaWASM.EssentiaJS === 'function') return window.EssentiaWASM;
-    if (window.Module && typeof window.Module.EssentiaJS === 'function') return window.Module;
-  }
-  return raw;
-}
-
-async function waitForEssentiaWASM(wasm) {
-  let backend = resolveEssentiaWasm(wasm);
-  if (backend && typeof backend.EssentiaJS === 'function') {
-    return backend;
-  }
-
-  return new Promise((resolve) => {
-    if (backend && typeof backend === 'object') {
-      const prevInit = backend.onRuntimeInitialized;
-      backend.onRuntimeInitialized = () => {
-        if (typeof prevInit === 'function') prevInit();
-        resolve(resolveEssentiaWasm(backend));
-      };
-    }
-
-    let tries = 0;
-    const interval = setInterval(() => {
-      tries++;
-      const candidate = resolveEssentiaWasm(backend || wasm);
-      if (candidate && typeof candidate.EssentiaJS === 'function') {
-        clearInterval(interval);
-        resolve(candidate);
-      } else if (tries > 60) {
-        clearInterval(interval);
-        resolve(candidate);
-      }
-    }, 50);
-  });
-}
-
 /**
- * Dual Pitch Detector integrating PitchYin (monophonic) and BasicPitch (polyphonic)
+ * Multi-mode Pitch & Note Detector integrating JIT-MPE, BasicPitch, Harmonic Salience, and SwiftF0
  */
 export class PitchDetector {
   constructor(options = {}) {
     this.sampleRate = options.sampleRate || 48000;
     this.modelUrl = options.modelUrl || '/model/model.json';
     this.swiftF0ModelUrl = options.swiftF0ModelUrl || './model/swift-f0.onnx';
+    this.jitMpeModelUrl = options.jitMpeModelUrl || './model/jit-mpe.onnx';
 
     // Algorithm enable flags
-    this.enablePitchYin = options.enablePitchYin ?? true;
     this.enableBasicPitch = options.enableBasicPitch ?? false;
     this.enableHarmonicSalience = options.enableHarmonicSalience ?? false;
     this.enableSwiftF0 = options.enableSwiftF0 ?? false;
+    this.enableFcpe = options.enableFcpe ?? false;
+    this.enableRmvpe = options.enableRmvpe ?? false;
+    this.enableJitMpe = options.enableJitMpe ?? false;
 
     // Thresholds & parameters
-    this.yinFrameSize = options.yinFrameSize || 2048;
-    this.yinMinFreq = options.yinMinFreq || 50;
-    this.yinMaxFreq = options.yinMaxFreq || 2000;
-    this.yinBand = options.yinBand || 'mid';
-    this.yinConfidenceThreshold = options.yinConfidenceThreshold || 0.60;
     this.basicPitchFrameThreshold = options.basicPitchFrameThreshold || 0.26;
     this.basicPitchOnsetThreshold = options.basicPitchOnsetThreshold || 0.34;
     this.swiftF0ConfidenceThreshold = options.swiftF0ConfidenceThreshold || 0.70;
 
     // Callbacks
-    this.onPitchYinFrame = options.onPitchYinFrame || null;
-    this.onPitchYinOnset = options.onPitchYinOnset || null;
     this.onBasicPitchFrame = options.onBasicPitchFrame || null;
     this.onBasicPitchOnset = options.onBasicPitchOnset || null;
     this.onHarmonicSalienceFrame = options.onHarmonicSalienceFrame || null;
     this.onSwiftF0Frame = options.onSwiftF0Frame || null;
-
-    // Essentia.js state
-    this.essentia = null;
-    this.pcmRingBuffer = new Float32Array(this.yinFrameSize);
-    this.lastPitchHz = 0;
-    this.lastMidi = 0;
-    this.lastRms = 0;
-    this.lastVoicedTime = 0;
-    this.isVoiced = false;
+    this.onFcpeFrame = options.onFcpeFrame || null;
+    this.onRmvpeFrame = options.onRmvpeFrame || null;
+    this.onJitMpeFrame = options.onJitMpeFrame || null;
 
     // BasicPitch state
     this.basicPitch = null;
@@ -130,6 +71,7 @@ export class PitchDetector {
 
     // SwiftF0 (ONNX Runtime Web WASM) state
     this.ort = null;
+    this._ortInitPromise = null;
     this.swiftF0Session = null;
     this.swiftF0Ready = false;
     this.swiftF0Evaluating = false;
@@ -143,17 +85,21 @@ export class PitchDetector {
     this.swiftLastMidi = 0;
     this.swiftLastVoicedTime = 0;
 
+    // JIT-MPE (causal polyphonic multi-pitch ONNX Runtime Web WASM) state
+    this.jitMpe = null;
+    this.jitMpeReady = false;
+    this._jitMpeInitPromise = null;
+
+    // Optional downloadable F0 engines (FCPE & RMVPE)
+    this.fcpe = null;
+    this.fcpeReady = false;
+    this.rmvpe = null;
+    this.rmvpeReady = false;
+
     this.init();
   }
 
   reset() {
-    this.pcmRingBuffer.fill(0);
-    this.lastPitchHz = 0;
-    this.lastMidi = 0;
-    this.lastRms = 0;
-    this.lastVoicedTime = 0;
-    this.isVoiced = false;
-
     this.basicPitchBuffer.fill(0);
     this.basicPitchBufferedSamples = 0;
     this.lastBasicPitchEvalTime = 0;
@@ -168,46 +114,28 @@ export class PitchDetector {
     this.swiftIsVoiced = false;
     this.swiftLastMidi = 0;
     this.swiftLastVoicedTime = 0;
+
+    if (this.jitMpe) {
+      this.jitMpe.reset();
+    }
+    if (this.fcpe) {
+      this.fcpe.reset();
+    }
+    if (this.rmvpe) {
+      this.rmvpe.reset();
+    }
   }
 
   async init() {
-    if (this.enablePitchYin) {
-      await this.initEssentia();
-    }
     if (this.enableBasicPitch) {
       await this.initBasicPitch();
     }
     if (this.enableSwiftF0) {
       await this.initSwiftF0();
     }
-  }
-
-  async initEssentia() {
-    if (this.essentia || this._essentiaInitPromise) return this._essentiaInitPromise;
-    this._essentiaInitPromise = (async () => {
-      try {
-        const essentiaMod = await import('essentia.js');
-        const essentiaPkg = essentiaMod.default || essentiaMod;
-        const Essentia = essentiaPkg.Essentia || (essentiaPkg.default && essentiaPkg.default.Essentia);
-        const rawEssentiaWASM = essentiaPkg.EssentiaWASM || (essentiaPkg.default && essentiaPkg.default.EssentiaWASM);
-        const wasmBackend = await waitForEssentiaWASM(rawEssentiaWASM);
-        if (Essentia && wasmBackend && typeof wasmBackend.EssentiaJS === 'function') {
-          this.essentia = new Essentia(wasmBackend);
-          console.log('[PitchDetector] Essentia.js PitchYin WASM initialized successfully.');
-        } else {
-          this._essentiaInitPromise = null;
-          console.warn('[PitchDetector] Essentia or EssentiaWASM.EssentiaJS not found:', {
-            hasEssentia: !!Essentia,
-            hasBackend: !!wasmBackend,
-            backendKeys: wasmBackend ? Object.keys(wasmBackend).slice(0, 10) : []
-          });
-        }
-      } catch (err) {
-        this._essentiaInitPromise = null;
-        console.error('[PitchDetector] Failed to initialize Essentia PitchYin:', err);
-      }
-    })();
-    return this._essentiaInitPromise;
+    if (this.enableJitMpe) {
+      await this.initJitMpe();
+    }
   }
 
   async initBasicPitch() {
@@ -243,10 +171,6 @@ export class PitchDetector {
   processAudio(samples, currentTime) {
     if (!samples || samples.length === 0) return;
 
-    if (this.enablePitchYin && this.essentia) {
-      this.processPitchYin(samples, currentTime);
-    }
-
     if (this.enableHarmonicSalience) {
       this.processHarmonicSalience(samples, currentTime);
     }
@@ -258,104 +182,17 @@ export class PitchDetector {
     if (this.enableSwiftF0 && this.swiftF0Ready) {
       this.accumulateSwiftF0(samples, currentTime);
     }
-  }
 
-  /**
-   * Monophonic PitchYin processing
-   */
-  processPitchYin(newSamples, currentTime) {
-    // Shift sliding ring buffer and append new samples
-    const num = Math.min(newSamples.length, this.yinFrameSize);
-    this.pcmRingBuffer.set(this.pcmRingBuffer.subarray(num));
-    this.pcmRingBuffer.set(newSamples.subarray(newSamples.length - num), this.yinFrameSize - num);
-
-    // Compute short-term RMS
-    let sumSq = 0;
-    for (let i = 0; i < this.yinFrameSize; i++) {
-      sumSq += this.pcmRingBuffer[i] * this.pcmRingBuffer[i];
+    if (this.enableFcpe && this.fcpeReady && this.fcpe) {
+      this.fcpe.processAudio(samples, currentTime);
     }
-    const rms = Math.sqrt(sumSq / this.yinFrameSize);
 
-    // Convert JS typed array to Essentia WASM vector
-    const audioVector = this.essentia.arrayToVector(this.pcmRingBuffer);
+    if (this.enableRmvpe && this.rmvpeReady && this.rmvpe) {
+      this.rmvpe.processAudio(samples, currentTime);
+    }
 
-    try {
-      // Execute PitchYin algorithm
-      const result = this.essentia.PitchYin(
-        audioVector,
-        this.yinFrameSize,
-        true,             // Parabolic interpolation for fine Hz accuracy
-        this.yinMaxFreq,  // Max search frequency (Hz)
-        this.yinMinFreq,  // Min search frequency (Hz)
-        this.sampleRate,
-        0.15              // Difference tolerance
-      );
-
-      const pitchHz = result.pitch;
-      const confidence = result.pitchConfidence;
-
-      if (confidence >= this.yinConfidenceThreshold && pitchHz >= this.yinMinFreq && pitchHz <= this.yinMaxFreq) {
-        const midi = hzToMidi(pitchHz);
-
-        // Detect note onset
-        let isOnset = false;
-        const timeSinceVoiced = currentTime - this.lastVoicedTime;
-
-        if (!this.isVoiced || timeSinceVoiced > 0.05) {
-          // Transition from unvoiced / silence to voiced
-          isOnset = true;
-        } else if (Math.abs(midi - this.lastMidi) >= 0.75) {
-          // Pitch jump of at least ~3/4 of a semitone
-          isOnset = true;
-        } else if (rms > 0.01 && rms / (this.lastRms + 1e-4) > 1.6) {
-          // Energy transient spike
-          isOnset = true;
-        }
-
-        this.isVoiced = true;
-        this.lastVoicedTime = currentTime;
-        this.lastPitchHz = pitchHz;
-        this.lastMidi = midi;
-        this.lastRms = rms;
-
-        const frameData = {
-          band: this.yinBand,
-          pitchHz,
-          midi,
-          confidence,
-          rms,
-          isOnset,
-          time: currentTime
-        };
-
-        if (isOnset && this.onPitchYinOnset) {
-          this.onPitchYinOnset(frameData);
-        }
-
-        if (this.onPitchYinFrame) {
-          this.onPitchYinFrame(frameData);
-        }
-      } else {
-        // Unvoiced or silent frame
-        if (this.isVoiced && currentTime - this.lastVoicedTime > 0.04) {
-          this.isVoiced = false;
-          if (this.onPitchYinFrame) {
-            this.onPitchYinFrame({
-              band: this.yinBand,
-              pitchHz: 0,
-              midi: 0,
-              confidence: 0,
-              rms,
-              isOnset: false,
-              time: currentTime,
-              isSilent: true
-            });
-          }
-        }
-      }
-    } finally {
-      // Free C++ WASM vector memory
-      audioVector.delete();
+    if (this.enableJitMpe && this.jitMpeReady && this.jitMpe) {
+      this.jitMpe.pushAudio(samples, currentTime);
     }
   }
 
@@ -679,13 +516,14 @@ export class PitchDetector {
     }
   }
 
-  async initSwiftF0() {
-    if (this.swiftF0Ready || this._swiftF0InitPromise) return this._swiftF0InitPromise;
-    this._swiftF0InitPromise = (async () => {
-      try {
-        const ort = await import('onnxruntime-web/wasm');
-        ort.env.wasm.numThreads = 1;
+  async _ensureOrt() {
+    if (this.ort) return this.ort;
+    if (this._ortInitPromise) return this._ortInitPromise;
+    this._ortInitPromise = (async () => {
+      const ort = await import('onnxruntime-web/wasm');
+      ort.env.wasm.numThreads = 1;
 
+      if (typeof self !== 'undefined' && self.location) {
         const wasmCandidates = ['../ort/', './ort/', '/ort/', './node_modules/onnxruntime-web/dist/', '/node_modules/onnxruntime-web/dist/'];
         for (const base of wasmCandidates) {
           try {
@@ -698,21 +536,72 @@ export class PitchDetector {
             }
           } catch (_) {}
         }
+      }
 
-        this.ort = ort;
+      this.ort = ort;
+      return ort;
+    })();
+    return this._ortInitPromise;
+  }
 
-        const urls = [this.swiftF0ModelUrl, './model/swift-f0.onnx', '/model/swift-f0.onnx'];
-        let modelBytes = null;
-        for (const url of urls) {
-          try {
-            const resp = await fetch(url);
-            const contentType = resp.headers.get('content-type') || '';
-            if (resp.ok && !contentType.includes('text/html')) {
-              modelBytes = new Uint8Array(await resp.arrayBuffer());
-              break;
-            }
-          } catch (_) {}
+  async _fetchFirstModel(urls) {
+    for (const url of urls) {
+      if (!url) continue;
+      try {
+        const resp = await fetch(url);
+        const contentType = resp.headers.get('content-type') || '';
+        if (resp.ok && !contentType.includes('text/html')) {
+          return new Uint8Array(await resp.arrayBuffer());
         }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  async initJitMpe() {
+    if (this.jitMpeReady || this._jitMpeInitPromise) return this._jitMpeInitPromise;
+    this._jitMpeInitPromise = (async () => {
+      try {
+        const ort = await this._ensureOrt();
+        const modelBytes = await this._fetchFirstModel([
+          this.jitMpeModelUrl,
+          './model/jit-mpe.onnx',
+          '/model/jit-mpe.onnx',
+        ]);
+        if (!modelBytes) {
+          throw new Error(`Could not fetch JIT-MPE ONNX model from ${this.jitMpeModelUrl}`);
+        }
+        const engine = new JitMpeEngine({
+          sampleRate: this.sampleRate,
+          onFrame: (frame) => {
+            if (!this.enableJitMpe) return;
+            if (this.onJitMpeFrame) {
+              this.onJitMpeFrame(frame);
+            }
+          },
+        });
+        await engine.init(ort, modelBytes);
+        this.jitMpe = engine;
+        this.jitMpeReady = true;
+        console.log('[PitchDetector] JIT-MPE ONNX model initialized.');
+      } catch (err) {
+        this._jitMpeInitPromise = null;
+        console.error('[PitchDetector] Failed to initialize JIT-MPE:', err);
+      }
+    })();
+    return this._jitMpeInitPromise;
+  }
+
+  async initSwiftF0() {
+    if (this.swiftF0Ready || this._swiftF0InitPromise) return this._swiftF0InitPromise;
+    this._swiftF0InitPromise = (async () => {
+      try {
+        const ort = await this._ensureOrt();
+        const modelBytes = await this._fetchFirstModel([
+          this.swiftF0ModelUrl,
+          './model/swift-f0.onnx',
+          '/model/swift-f0.onnx',
+        ]);
         if (!modelBytes) {
           throw new Error(`Could not fetch SwiftF0 ONNX model from ${this.swiftF0ModelUrl}`);
         }
@@ -728,6 +617,47 @@ export class PitchDetector {
       }
     })();
     return this._swiftF0InitPromise;
+  }
+
+  /**
+   * Initialize an optional downloadable F0 engine ('fcpe' or 'rmvpe') from pre-downloaded ONNX bytes.
+   * @param {'fcpe' | 'rmvpe'} mode
+   * @param {ArrayBuffer | Uint8Array} modelBytes
+   */
+  async initMelF0Model(mode, modelBytes) {
+    const isRmvpe = mode === 'rmvpe';
+    if (isRmvpe && this.rmvpeReady) return this.rmvpe.provider;
+    if (!isRmvpe && this.fcpeReady) return this.fcpe.provider;
+
+    // Load full onnxruntime-web (WebGPU + WASM) for heavy optional F0 models when WebGPU is available
+    let ort;
+    if (typeof navigator !== 'undefined' && navigator.gpu) {
+      ort = await import('onnxruntime-web');
+      ort.env.wasm.numThreads = 1;
+      ort.env.wasm.proxy = false;
+    } else {
+      ort = await this._ensureOrt();
+    }
+    const engine = new MelF0Engine({
+      mode,
+      sampleRate: this.sampleRate,
+      onFrame: (frame) => {
+        if (isRmvpe) {
+          if (this.enableRmvpe && this.onRmvpeFrame) this.onRmvpeFrame(frame);
+        } else {
+          if (this.enableFcpe && this.onFcpeFrame) this.onFcpeFrame(frame);
+        }
+      },
+    });
+    await engine.init(ort, modelBytes);
+    if (isRmvpe) {
+      this.rmvpe = engine;
+      this.rmvpeReady = true;
+    } else {
+      this.fcpe = engine;
+      this.fcpeReady = true;
+    }
+    return engine.provider;
   }
 
   accumulateSwiftF0(samples, currentTime) {

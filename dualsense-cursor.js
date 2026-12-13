@@ -11,6 +11,7 @@ const INTERACTABLE_SELECTOR = [
   'a[href]',
   '[role="button"]',
   '[role="slider"]:not([aria-disabled="true"])',
+  '[role="separator"]:not([aria-disabled="true"])',
 ].join(', ');
 
 function findInteractable(el) {
@@ -33,6 +34,7 @@ export class DualSenseCursor {
    * @param {number} [options.touchSensitivity=0.85] - Relative touchpad movement multiplier.
    * @param {number} [options.touchScrollSensitivity=1.1] - Two-finger touchpad scroll multiplier.
    * @param {boolean} [options.requireFocus=true] - Only process gamepad input when the tab is visible and focused.
+   * @param {import('./perf-hud.js').PerfHud | null} [options.perfHud=null]
    */
   constructor({
     haptics = null,
@@ -42,8 +44,10 @@ export class DualSenseCursor {
     touchSensitivity = 0.85,
     touchScrollSensitivity = 1.1,
     requireFocus = true,
+    perfHud = null,
   } = {}) {
     this.haptics = haptics;
+    this.perfHud = perfHud;
     this.stickSpeed = stickSpeed;
     this.scrollSpeed = scrollSpeed;
     this.stickDeadzone = stickDeadzone;
@@ -69,15 +73,26 @@ export class DualSenseCursor {
     this._lastTwoFingerY = 0;
 
     this._prevClick = false;
+    this._prevCircle = false;
     this._draggingRange = null;
     this._draggingPointerTarget = null;
     this._lastPointerHit = null;
+    this._lastClickTarget = null;
+    this._lastClickAt = 0;
+    this._lastClickX = 0;
+    this._lastClickY = 0;
+    this._lockEl = null;
+    this._axisLock = null; // { axis: 'x' | 'y', fixedX?: number, fixedY?: number, minX?: number, maxX?: number, minY?: number, maxY?: number }
     this._hoveredEl = null;
+    this._passiveHoverEl = null;
     this._lastHoverHapticAt = 0;
     this._prevDpadDir = 0;
     this._prevDpadY = 0;
     this._dpadHoldStartAt = 0;
     this._dpadLastRepeatAt = 0;
+    this._dpadYHoldStartAt = 0;
+    this._dpadYLastRepeatAt = 0;
+    this._selectMenu = null;
 
     this._ensureStyles();
     this._el = this._createCursorElement();
@@ -112,9 +127,28 @@ export class DualSenseCursor {
         transform-origin: 4px 2px;
         transition: transform 0.08s ease;
       }
+      .ds-cursor-svg--pointer {
+        margin-left: -4px;
+        margin-top: -2px;
+      }
+      .ds-cursor-svg--ns-resize {
+        display: none;
+        transform-origin: 11px 11px;
+        margin-left: -11px;
+        margin-top: -11px;
+      }
+      .ds-cursor--ns-resize .ds-cursor-svg--pointer {
+        display: none;
+      }
+      .ds-cursor--ns-resize .ds-cursor-svg--ns-resize {
+        display: block;
+      }
       .ds-cursor--hover .ds-cursor-svg {
         transform: scale(1.14);
         filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.65));
+      }
+      .ds-cursor--ns-resize.ds-cursor--hover .ds-cursor-svg--ns-resize {
+        filter: drop-shadow(0 0 6px rgba(236, 72, 153, 0.75));
       }
       .ds-cursor--pressed .ds-cursor-svg {
         transform: scale(0.9);
@@ -122,6 +156,58 @@ export class DualSenseCursor {
       .ds-hover {
         outline: 2px solid rgba(56, 189, 248, 0.75);
         outline-offset: 2px;
+      }
+      .ds-select-menu {
+        position: fixed;
+        z-index: 10060;
+        min-width: 170px;
+        max-width: min(320px, calc(100vw - 16px));
+        padding: 6px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        background: rgba(13, 16, 28, 0.95);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        border: 1px solid color-mix(in srgb, var(--ds-menu-accent, #38bdf8) 55%, rgba(72, 82, 126, 0.7));
+        border-radius: 14px;
+        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.68), 0 0 18px color-mix(in srgb, var(--ds-menu-accent, #38bdf8) 20%, transparent);
+      }
+      .ds-select-menu-item {
+        width: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 7px 12px;
+        border: 1px solid transparent;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.03);
+        color: #e2e8f0;
+        font-family: inherit;
+        font-size: 0.78rem;
+        font-weight: 600;
+        text-align: left;
+        cursor: pointer;
+        transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+      }
+      .ds-select-menu-item:hover,
+      .ds-select-menu-item.is-active {
+        background: color-mix(in srgb, var(--ds-menu-accent, #38bdf8) 24%, rgba(20, 26, 44, 0.95));
+        border-color: color-mix(in srgb, var(--ds-menu-accent, #38bdf8) 65%, transparent);
+        color: #ffffff;
+        box-shadow: 0 0 12px color-mix(in srgb, var(--ds-menu-accent, #38bdf8) 28%, transparent);
+      }
+      .ds-select-menu-item.is-selected::after {
+        content: '✓';
+        font-size: 0.78rem;
+        font-weight: 700;
+        color: var(--ds-menu-accent, #38bdf8);
+        flex-shrink: 0;
+      }
+      .ds-select-menu-item:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
       }
     `;
     document.head.appendChild(style);
@@ -132,8 +218,11 @@ export class DualSenseCursor {
     el.className = 'ds-cursor';
     el.setAttribute('aria-hidden', 'true');
     el.innerHTML = `
-      <svg class="ds-cursor-svg" width="22" height="22" viewBox="0 0 24 24" fill="none">
+      <svg class="ds-cursor-svg ds-cursor-svg--pointer" width="22" height="22" viewBox="0 0 24 24" fill="none">
         <path d="M4 2L19.5 11.5L12.5 13.5L9.5 20.5L4 2Z" fill="#f8fafc" stroke="#0f172a" stroke-width="1.8" stroke-linejoin="round"/>
+      </svg>
+      <svg class="ds-cursor-svg ds-cursor-svg--ns-resize" width="22" height="22" viewBox="0 0 24 24" fill="none">
+        <path d="M12 2L16.5 7.5H13.5V16.5H16.5L12 22L7.5 16.5H10.5V7.5H7.5L12 2Z" fill="#f8fafc" stroke="#0f172a" stroke-width="1.7" stroke-linejoin="round"/>
       </svg>
     `;
     document.body.appendChild(el);
@@ -146,18 +235,38 @@ export class DualSenseCursor {
       this._setPosition(e.clientX, e.clientY, true, true);
     };
     this._onMouseLeave = () => {
+      if (this._lockEl) return;
       this._setVisible(false);
     };
     this._onPointerDown = (e) => {
       if (!e.isTrusted || e.pointerType !== 'mouse') return;
+      if (this._selectMenu && !(e.target instanceof Node && this._selectMenu.container.contains(e.target))) {
+        this._closeSelectMenu(false);
+      }
       this._el.classList.add('ds-cursor--pressed');
+      queueMicrotask(() => this._updateCursorShape());
     };
     this._onPointerUp = (e) => {
       if (!e.isTrusted || e.pointerType !== 'mouse') return;
       this._el.classList.remove('ds-cursor--pressed');
+      queueMicrotask(() => this._updateCursorShape());
     };
     this._onResize = () => {
+      if (this._selectMenu) {
+        this._positionSelectMenu();
+      }
       this._setPosition(this.x, this.y, this._visible);
+    };
+    this._onScroll = () => {
+      if (this._selectMenu) {
+        this._positionSelectMenu();
+      }
+    };
+    this._onKeyDown = (e) => {
+      if (e.key === 'Escape' && this._selectMenu) {
+        e.preventDefault();
+        this._closeSelectMenu(true);
+      }
     };
     this._onFocusLost = () => {
       if (!this._isTabFocused()) {
@@ -171,6 +280,8 @@ export class DualSenseCursor {
     window.addEventListener('pointerup', this._onPointerUp, { passive: true });
     window.addEventListener('pointercancel', this._onPointerUp, { passive: true });
     window.addEventListener('resize', this._onResize, { passive: true });
+    window.addEventListener('scroll', this._onScroll, { passive: true });
+    window.addEventListener('keydown', this._onKeyDown);
     window.addEventListener('blur', this._onFocusLost);
     document.addEventListener('visibilitychange', this._onFocusLost);
   }
@@ -179,6 +290,16 @@ export class DualSenseCursor {
     if (!this.requireFocus) return true;
     if (typeof document === 'undefined') return true;
     return document.visibilityState === 'visible' && document.hasFocus();
+  }
+
+  /**
+   * Release any held virtual-cursor drag, stick velocity, axis lock, hover state, or open menu.
+   * Call when the controller disconnects so controls never remain stuck.
+   */
+  resetGamepadState() {
+    this._resetGamepadState();
+    this._setHoveredElement(null);
+    this._setPassiveHoverElement(null);
   }
 
   _resetGamepadState() {
@@ -197,9 +318,14 @@ export class DualSenseCursor {
       this._dispatchPointerEvent(this._draggingPointerTarget, 'pointerup');
       this._draggingPointerTarget = null;
     }
+    this._lockEl = null;
+    this._axisLock = null;
+    this._closeSelectMenu(false);
     this._el.classList.remove('ds-cursor--pressed');
+    this._updateCursorShape();
     this._prevDpadDir = 0;
     this._prevDpadY = 0;
+    this._prevCircle = false;
   }
 
   _setVisible(visible) {
@@ -208,6 +334,7 @@ export class DualSenseCursor {
     document.documentElement.classList.toggle('ds-cursor-hidden', visible);
     if (!visible) {
       this._setHoveredElement(null);
+      this._setPassiveHoverElement(null);
     }
   }
 
@@ -229,6 +356,30 @@ export class DualSenseCursor {
   }
 
   /**
+   * Lock cursor movement to the bounding rect of an element (e.g. piano keyboard while dragging),
+   * or pass `null` to release the lock.
+   * @param {Element | null} el
+   */
+  setLockElement(el) {
+    this._lockEl = el instanceof Element ? el : null;
+    if (this._lockEl) {
+      this._setPosition(this.x, this.y, this._visible, true);
+    }
+  }
+
+  /**
+   * Constrain virtual cursor movement to a single axis (e.g. horizontal slider or vertical resize bar),
+   * or pass `null` to clear.
+   * @param {{ axis: 'x' | 'y', fixedX?: number, fixedY?: number, minX?: number, maxX?: number, minY?: number, maxY?: number } | null} lock
+   */
+  setAxisLock(lock) {
+    this._axisLock = lock && (lock.axis === 'x' || lock.axis === 'y') ? { ...lock } : null;
+    if (this._axisLock) {
+      this._setPosition(this.x, this.y, this._visible, true);
+    }
+  }
+
+  /**
    * Programmatically move the simulated cursor to viewport coordinates without
    * emitting synthetic pointer events.
    * @param {number} x
@@ -238,33 +389,72 @@ export class DualSenseCursor {
     this._setPosition(x, y, this._visible, true);
   }
 
-  _setPosition(x, y, show = true, fromMouse = false) {
-    const maxX = Math.max(0, window.innerWidth - 1);
-    const maxY = Math.max(0, window.innerHeight - 1);
-    this.x = Math.max(0, Math.min(maxX, x));
-    this.y = Math.max(0, Math.min(maxY, y));
+  _setPosition(x, y, show = true, fromMouse = false, suppressDragDispatch = false) {
+    let minX = 0;
+    let maxX = Math.max(0, window.innerWidth - 1);
+    let minY = 0;
+    let maxY = Math.max(0, window.innerHeight - 1);
+    if (this._lockEl) {
+      const rect = this._lockEl.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        minX = Math.max(minX, rect.left);
+        maxX = Math.min(maxX, Math.max(rect.left, rect.right - 0.5));
+        minY = Math.max(minY, rect.top);
+        maxY = Math.min(maxY, Math.max(rect.top, rect.bottom - 0.5));
+      }
+    }
+    let nextX = Math.max(minX, Math.min(maxX, x));
+    let nextY = Math.max(minY, Math.min(maxY, y));
+    if (this._axisLock && !fromMouse) {
+      if (this._axisLock.axis === 'x') {
+        const loX = typeof this._axisLock.minX === 'number' ? Math.max(minX, this._axisLock.minX) : minX;
+        const hiX = typeof this._axisLock.maxX === 'number' ? Math.min(maxX, this._axisLock.maxX) : maxX;
+        nextX = Math.max(loX, Math.min(hiX, nextX));
+        if (typeof this._axisLock.fixedY === 'number') {
+          nextY = Math.max(minY, Math.min(maxY, this._axisLock.fixedY));
+        }
+      } else if (this._axisLock.axis === 'y') {
+        const loY = typeof this._axisLock.minY === 'number' ? Math.max(minY, this._axisLock.minY) : minY;
+        const hiY = typeof this._axisLock.maxY === 'number' ? Math.min(maxY, this._axisLock.maxY) : maxY;
+        nextY = Math.max(loY, Math.min(hiY, nextY));
+        if (typeof this._axisLock.fixedX === 'number') {
+          nextX = Math.max(minX, Math.min(maxX, this._axisLock.fixedX));
+        }
+      }
+    }
+    this.x = nextX;
+    this.y = nextY;
     this._el.style.transform = `translate3d(${this.x}px, ${this.y}px, 0)`;
 
     if (show && !this._visible) {
       this._setVisible(true);
     }
 
-    if (this._draggingRange) {
+    if (this._draggingRange && !suppressDragDispatch) {
       this._scrubRange(this._draggingRange);
     }
 
     const hit = document.elementFromPoint(this.x, this.y);
-    const interactable = findInteractable(hit);
+    const activeDragInteractable = this._draggingRange
+      || (this._draggingPointerTarget ? findInteractable(this._draggingPointerTarget) : null);
+    const interactable = activeDragInteractable || findInteractable(hit);
     this._setHoveredElement(interactable);
+    const passiveExpand =
+      !activeDragInteractable && hit instanceof Element ? hit.closest('[data-hover-expand]') : null;
+    this._setPassiveHoverElement(passiveExpand);
+    this._updateCursorShape();
 
     if (!fromMouse) {
       if (this._draggingPointerTarget) {
-        this._dispatchPointerEvent(this._draggingPointerTarget, 'pointermove');
+        if (!suppressDragDispatch) {
+          this._dispatchPointerEvent(this._draggingPointerTarget, 'pointermove');
+        }
       } else {
+        const directEl = hit instanceof Element ? hit.closest('[data-pointer-interactive]') : null;
         const isDirectPointerTarget =
           (interactable && interactable.getAttribute('role') === 'slider') ||
-          (hit instanceof Element && hit.hasAttribute('data-pointer-interactive'));
-        const pointerHit = isDirectPointerTarget ? hit : null;
+          Boolean(directEl);
+        const pointerHit = directEl || (isDirectPointerTarget ? hit : null);
         if (this._lastPointerHit && this._lastPointerHit !== pointerHit) {
           this._dispatchPointerEvent(this._lastPointerHit, 'pointerleave');
         }
@@ -273,6 +463,26 @@ export class DualSenseCursor {
         }
         this._lastPointerHit = pointerHit;
       }
+    }
+  }
+
+  _updateCursorShape() {
+    const isNsResize =
+      document.body.classList.contains('is-resizing-spectral') ||
+      (this._hoveredEl instanceof Element && this._hoveredEl.getAttribute('role') === 'separator') ||
+      (this._draggingPointerTarget instanceof Element &&
+        this._draggingPointerTarget.getAttribute('role') === 'separator');
+    this._el.classList.toggle('ds-cursor--ns-resize', Boolean(isNsResize));
+  }
+
+  _setPassiveHoverElement(nextEl) {
+    if (nextEl === this._passiveHoverEl) return;
+    if (this._passiveHoverEl) {
+      this._passiveHoverEl.classList.remove('ds-passive-hover');
+    }
+    this._passiveHoverEl = nextEl;
+    if (nextEl) {
+      nextEl.classList.add('ds-passive-hover');
     }
   }
 
@@ -285,6 +495,12 @@ export class DualSenseCursor {
     if (nextEl) {
       nextEl.classList.add('ds-hover');
       this._el.classList.add('ds-cursor--hover');
+      if (this._selectMenu) {
+        const menuIdx = this._selectMenu.items.findIndex((item) => item.btn === nextEl && !item.disabled);
+        if (menuIdx >= 0 && menuIdx !== this._selectMenu.activeIndex) {
+          this._setSelectMenuActiveIndex(menuIdx, false);
+        }
+      }
       const now = performance.now();
       if (this.haptics && now - this._lastHoverHapticAt >= 40) {
         this._lastHoverHapticAt = now;
@@ -295,32 +511,334 @@ export class DualSenseCursor {
     }
   }
 
-  _scrubRange(input) {
+  _getRangeGeometry(input) {
     const rect = input.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const ratio = Math.max(0, Math.min(1, (this.x - rect.left) / rect.width));
     const min = parseFloat(input.min || '0');
     const max = parseFloat(input.max || '100');
-    const step = parseFloat(input.step || '1');
-    const raw = min + ratio * (max - min);
-    const stepped = step > 0 ? Math.round((raw - min) / step) * step + min : raw;
+    const attrStep = parseFloat(input.step);
+    const step = Number.isFinite(attrStep) && attrStep > 0 ? attrStep : 1;
+    const isVertical =
+      input.getAttribute('aria-orientation') === 'vertical' || rect.height > rect.width * 1.5;
+    const thumbHalf = Math.min(7, (isVertical ? rect.height : rect.width) * 0.25);
+    const trackStart = (isVertical ? rect.top : rect.left) + thumbHalf;
+    const trackLength = Math.max(1, (isVertical ? rect.height : rect.width) - thumbHalf * 2);
+    return {
+      rect,
+      min,
+      max,
+      step,
+      isVertical,
+      thumbHalf,
+      trackStart,
+      trackEnd: trackStart + trackLength,
+      trackLength,
+      centerX: rect.left + rect.width * 0.5,
+      centerY: rect.top + rect.height * 0.5,
+    };
+  }
+
+  _setRangeValue(input, rawValue) {
+    const { min, max, step } = this._getRangeGeometry(input);
+    const stepped = step > 0 ? Math.round((rawValue - min) / step) * step + min : rawValue;
     const clamped = Math.max(min, Math.min(max, Number(stepped.toFixed(6))));
     if (String(clamped) !== input.value) {
       input.value = String(clamped);
       input.dispatchEvent(new Event('input', { bubbles: true }));
     }
+    return clamped;
+  }
+
+  _scrubRange(input) {
+    const geom = this._getRangeGeometry(input);
+    if (geom.rect.width <= 0 || geom.rect.height <= 0) return;
+    const coord = geom.isVertical ? this.y : this.x;
+    const rawRatio = (coord - geom.trackStart) / geom.trackLength;
+    const ratio = geom.isVertical
+      ? 1 - Math.max(0, Math.min(1, rawRatio))
+      : Math.max(0, Math.min(1, rawRatio));
+    const raw = geom.min + ratio * (geom.max - geom.min);
+    this._setRangeValue(input, raw);
+  }
+
+  _getTileControls(el) {
+    if (!(el instanceof Element)) return [];
+    const tile = el.closest('.tile-carved, .tile');
+    if (!tile) return [];
+    return Array.from(
+      tile.querySelectorAll(
+        '[role="radiogroup"], [role="slider"]:not([aria-disabled="true"]), input[type="range"]:not(:disabled)'
+      )
+    );
+  }
+
+  _findDirectTileControl(el) {
+    if (!(el instanceof Element)) return null;
+    if (el instanceof HTMLInputElement && el.type === 'range' && !el.disabled) return el;
+    const rangePill = el.closest('.tile-cutout-pill');
+    if (rangePill) {
+      const range = rangePill.querySelector('input[type="range"]:not(:disabled)');
+      if (range instanceof HTMLInputElement) return range;
+    }
+    const slider = el.closest('[role="slider"]:not([aria-disabled="true"])');
+    if (slider instanceof HTMLElement) return slider;
+    const radioGroup = el.closest('[role="radiogroup"]');
+    if (radioGroup instanceof HTMLElement) return radioGroup;
+    return null;
+  }
+
+  _snapToTileControl(ctrl) {
+    if (ctrl instanceof HTMLInputElement && ctrl.type === 'range') {
+      this._snapToRangeThumb(ctrl);
+    } else if (ctrl instanceof HTMLElement && ctrl.getAttribute('role') === 'slider') {
+      this._snapToSliderHandle(ctrl);
+    } else if (ctrl instanceof HTMLElement && ctrl.getAttribute('role') === 'radiogroup') {
+      const activeRadio =
+        ctrl.querySelector('[role="radio"][aria-checked="true"]:not(:disabled)') ||
+        ctrl.querySelector('[role="radio"]:not(:disabled)');
+      this._snapToElementCenter(activeRadio || ctrl);
+    } else if (ctrl instanceof Element) {
+      this._snapToElementCenter(ctrl);
+    }
+  }
+
+  _nudgeRadioGroup(groupEl, dir) {
+    const radios = Array.from(groupEl.querySelectorAll('[role="radio"]:not(:disabled)'));
+    if (radios.length === 0) return;
+    let targetIdx;
+    if (radios.length === 2) {
+      targetIdx = dir < 0 ? 0 : 1;
+    } else {
+      const checkedIdx = radios.findIndex((r) => r.getAttribute('aria-checked') === 'true');
+      const baseIdx = checkedIdx >= 0 ? checkedIdx : 0;
+      targetIdx = Math.max(0, Math.min(radios.length - 1, baseIdx + dir));
+    }
+    const targetRadio = radios[targetIdx];
+    if (targetRadio instanceof HTMLElement) {
+      if (targetRadio.getAttribute('aria-checked') !== 'true') {
+        targetRadio.click();
+      }
+      this._snapToElementCenter(targetRadio);
+    }
+  }
+
+  _findAssociatedRange(el) {
+    if (!(el instanceof Element)) return null;
+    if (el instanceof HTMLInputElement && el.type === 'range' && !el.disabled) return el;
+    const tile = el.closest('.tile-carved, .tile');
+    if (!tile) return null;
+    const range = tile.querySelector('input[type="range"]:not(:disabled)');
+    return range instanceof HTMLInputElement ? range : null;
+  }
+
+  _findAssociatedSliderRole(el) {
+    if (!(el instanceof Element)) return null;
+    const direct = el.closest('[role="slider"]:not([aria-disabled="true"])');
+    if (direct instanceof HTMLElement) return direct;
+    const tile = el.closest('.tile-carved, .tile');
+    if (!tile) return null;
+    const slider = tile.querySelector('[role="slider"]:not([aria-disabled="true"])');
+    return slider instanceof HTMLElement ? slider : null;
+  }
+
+  _findAssociatedSelect(el) {
+    if (!(el instanceof Element)) return null;
+    if (el instanceof HTMLSelectElement && !el.disabled) return el;
+    const tile = el.closest('.tile-carved, .tile');
+    if (!tile) return null;
+    const select = tile.querySelector('select:not(:disabled)');
+    return select instanceof HTMLSelectElement ? select : null;
+  }
+
+  _snapToElementCenter(el) {
+    if (!(el instanceof Element)) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    this._setPosition(rect.left + rect.width * 0.5, rect.top + rect.height * 0.5, true, false, true);
+  }
+
+  _snapToRangeThumb(input) {
+    const geom = this._getRangeGeometry(input);
+    if (geom.rect.width <= 0 || geom.rect.height <= 0) return;
+    const val = parseFloat(input.value || String(geom.min));
+    const ratio =
+      geom.max > geom.min ? Math.max(0, Math.min(1, (val - geom.min) / (geom.max - geom.min))) : 0;
+    const x = geom.isVertical ? geom.centerX : geom.trackStart + ratio * geom.trackLength;
+    const y = geom.isVertical ? geom.trackStart + (1 - ratio) * geom.trackLength : geom.centerY;
+    this._setPosition(x, y, true, false, true);
+  }
+
+  _snapToSliderHandle(el) {
+    const canvas = el.querySelector('canvas');
+    const rect = (canvas || el).getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    let localX = parseFloat(el.dataset.handleX || '');
+    if (!Number.isFinite(localX)) {
+      const min = parseFloat(el.getAttribute('aria-valuemin') || '0');
+      const max = parseFloat(el.getAttribute('aria-valuemax') || '100');
+      const now = parseFloat(el.getAttribute('aria-valuenow') || String(min));
+      const ratio = max > min ? Math.max(0, Math.min(1, (now - min) / (max - min))) : 0.5;
+      localX = ratio * rect.width;
+    }
+    const x = rect.left + Math.max(2, Math.min(rect.width - 2, localX));
+    const y = rect.top + rect.height * 0.5;
+    this._setPosition(x, y, true, false, true);
+  }
+
+  _positionSelectMenu() {
+    if (!this._selectMenu) return;
+    const { selectEl, container } = this._selectMenu;
+    if (!selectEl.isConnected) {
+      this._closeSelectMenu(false);
+      return;
+    }
+    const selRect = selectEl.getBoundingClientRect();
+    if (selRect.width <= 0 || selRect.height <= 0) {
+      this._closeSelectMenu(false);
+      return;
+    }
+    const maxMenuWidth = Math.max(170, window.innerWidth - 16);
+    container.style.minWidth = `${Math.min(Math.max(170, Math.round(selRect.width)), maxMenuWidth)}px`;
+    const menuRect = container.getBoundingClientRect();
+    const left = Math.max(8, Math.min(window.innerWidth - menuRect.width - 8, selRect.left));
+    const spaceBelow = window.innerHeight - selRect.bottom - 8;
+    const spaceAbove = selRect.top - 8;
+    const top =
+      spaceBelow >= menuRect.height + 6 || spaceBelow >= spaceAbove
+        ? Math.min(window.innerHeight - menuRect.height - 8, selRect.bottom + 6)
+        : Math.max(8, selRect.top - menuRect.height - 6);
+    container.style.left = `${Math.round(left)}px`;
+    container.style.top = `${Math.round(top)}px`;
+  }
+
+  _setSelectMenuActiveIndex(index, snapCursor = true) {
+    if (!this._selectMenu) return;
+    const { items } = this._selectMenu;
+    if (index < 0 || index >= items.length || items[index].disabled) return;
+    this._selectMenu.activeIndex = index;
+    for (let i = 0; i < items.length; i++) {
+      items[i].btn.classList.toggle('is-active', i === index);
+    }
+    if (snapCursor) {
+      this._snapToElementCenter(items[index].btn);
+    }
+  }
+
+  _moveSelectMenuHighlight(delta) {
+    if (!this._selectMenu || delta === 0) return;
+    const { items, activeIndex } = this._selectMenu;
+    if (items.length === 0) return;
+    let next = activeIndex;
+    for (let step = 0; step < items.length; step++) {
+      next = (next + (delta > 0 ? 1 : -1) + items.length) % items.length;
+      if (!items[next].disabled) {
+        this._setSelectMenuActiveIndex(next, true);
+        return;
+      }
+    }
+  }
+
+  _openSelectMenu(selectEl) {
+    if (!(selectEl instanceof HTMLSelectElement) || selectEl.disabled) return;
+    if (this._selectMenu && this._selectMenu.selectEl === selectEl) {
+      const current = this._selectMenu.items[this._selectMenu.activeIndex];
+      if (current) this._snapToElementCenter(current.btn);
+      return;
+    }
+    this._closeSelectMenu(false);
+
+    const container = document.createElement('div');
+    container.className = 'ds-select-menu';
+    container.setAttribute('role', 'listbox');
+    const accent = getComputedStyle(selectEl).getPropertyValue('--spec-color').trim();
+    if (accent) {
+      container.style.setProperty('--ds-menu-accent', accent);
+    }
+
+    const items = [];
+    const options = Array.from(selectEl.options);
+    for (let i = 0; i < options.length; i++) {
+      const opt = options[i];
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ds-select-menu-item';
+      btn.setAttribute('role', 'option');
+      btn.textContent = opt.textContent || opt.label || opt.value;
+      if (opt.disabled) {
+        btn.disabled = true;
+      }
+      if (i === selectEl.selectedIndex) {
+        btn.classList.add('is-selected');
+        btn.setAttribute('aria-selected', 'true');
+      } else {
+        btn.setAttribute('aria-selected', 'false');
+      }
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._commitSelectMenuSelection(i);
+      });
+      btn.addEventListener('pointerenter', () => {
+        if (!opt.disabled) {
+          this._setSelectMenuActiveIndex(i, false);
+        }
+      });
+      container.appendChild(btn);
+      items.push({ btn, optionIndex: i, value: opt.value, disabled: opt.disabled });
+    }
+
+    if (items.length === 0) return;
+
+    document.body.appendChild(container);
+    let initialIndex = selectEl.selectedIndex >= 0 ? selectEl.selectedIndex : 0;
+    if (items[initialIndex]?.disabled) {
+      const firstEnabled = items.findIndex((it) => !it.disabled);
+      initialIndex = firstEnabled >= 0 ? firstEnabled : 0;
+    }
+
+    this._selectMenu = {
+      selectEl,
+      container,
+      items,
+      activeIndex: initialIndex,
+    };
+
+    this._positionSelectMenu();
+    this._setSelectMenuActiveIndex(initialIndex, true);
+  }
+
+  _commitSelectMenuSelection(optionIndex) {
+    if (!this._selectMenu) return;
+    const { selectEl, items } = this._selectMenu;
+    const targetItem = items[optionIndex];
+    if (!targetItem || targetItem.disabled) {
+      this._closeSelectMenu(true);
+      return;
+    }
+    this._closeSelectMenu(false);
+    this._snapToElementCenter(selectEl);
+    if (selectEl.selectedIndex !== optionIndex) {
+      selectEl.selectedIndex = optionIndex;
+      selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  }
+
+  _closeSelectMenu(restoreCursor = false) {
+    if (!this._selectMenu) return;
+    const { selectEl, container } = this._selectMenu;
+    this._selectMenu = null;
+    if (this._hoveredEl && container.contains(this._hoveredEl)) {
+      this._setHoveredElement(null);
+    }
+    container.remove();
+    if (restoreCursor && selectEl.isConnected) {
+      this._snapToElementCenter(selectEl);
+    }
   }
 
   _nudgeRange(input, dir) {
-    const min = parseFloat(input.min || '0');
-    const max = parseFloat(input.max || '100');
-    const step = parseFloat(input.step || '1') || 1;
-    const current = parseFloat(input.value || '0');
-    const next = Math.max(min, Math.min(max, Number((current + dir * step).toFixed(6))));
-    if (String(next) !== input.value) {
-      input.value = String(next);
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    }
+    const { min, step } = this._getRangeGeometry(input);
+    const current = parseFloat(input.value || String(min));
+    this._setRangeValue(input, current + dir * step);
+    this._snapToRangeThumb(input);
   }
 
   _startStickLoop() {
@@ -331,6 +849,8 @@ export class DualSenseCursor {
         this._resetGamepadState();
         return;
       }
+      const perfOn = Boolean(this.perfHud && this.perfHud.enabled);
+      const t0 = perfOn ? performance.now() : 0;
       const dt = Math.min(0.05, Math.max(0, (now - this._lastFrameTime) / 1000));
       this._lastFrameTime = now;
       const hasCursor = this._stickVx !== 0 || this._stickVy !== 0;
@@ -340,6 +860,9 @@ export class DualSenseCursor {
       }
       if (hasScroll) {
         window.scrollBy(this._scrollVx * dt, this._scrollVy * dt);
+      }
+      if (perfOn) {
+        this.perfHud.record('cursor.tick', performance.now() - t0);
       }
       if (hasCursor || hasScroll) {
         this._rafId = requestAnimationFrame(tick);
@@ -359,6 +882,7 @@ export class DualSenseCursor {
       this._resetGamepadState();
       if (buttons) {
         this._prevClick = Boolean(buttons.buttonCross || buttons.buttonPad);
+        this._prevCircle = Boolean(buttons.buttonCircle);
       }
       return;
     }
@@ -436,61 +960,159 @@ export class DualSenseCursor {
     }
 
     if (buttons) {
+      const circlePressed = Boolean(buttons.buttonCircle);
+      if (circlePressed && !this._prevCircle && this._selectMenu) {
+        this._closeSelectMenu(true);
+      }
+      this._prevCircle = circlePressed;
+
       const clickPressed = Boolean(buttons.buttonCross || buttons.buttonPad);
       if (clickPressed && !this._prevClick) {
         this._el.classList.add('ds-cursor--pressed');
         const hit = document.elementFromPoint(this.x, this.y);
-        const target = findInteractable(hit);
-        if (target instanceof HTMLInputElement && target.type === 'range') {
-          this._draggingRange = target;
-          this._scrubRange(target);
-        } else if (target instanceof HTMLElement && target.getAttribute('role') === 'slider') {
-          target.focus({ preventScroll: true });
-          this._draggingPointerTarget = hit instanceof Element ? hit : target;
-          this._dispatchPointerEvent(this._draggingPointerTarget, 'pointerdown');
-        } else if (hit instanceof Element && hit.hasAttribute('data-pointer-interactive')) {
-          this._draggingPointerTarget = hit;
-          this._dispatchPointerEvent(this._draggingPointerTarget, 'pointerdown');
-        } else if (target instanceof HTMLElement) {
-          target.focus({ preventScroll: true });
-          if (target instanceof HTMLSelectElement && typeof target.showPicker === 'function') {
-            try { target.showPicker(); } catch (e) { target.click(); }
+        if (this._selectMenu) {
+          const itemBtn = hit instanceof Element ? hit.closest('.ds-select-menu-item') : null;
+          if (itemBtn && this._selectMenu.container.contains(itemBtn)) {
+            const idx = this._selectMenu.items.findIndex((it) => it.btn === itemBtn);
+            if (idx >= 0) {
+              this._commitSelectMenuSelection(idx);
+            }
           } else {
-            target.click();
+            this._closeSelectMenu(false);
+          }
+        } else {
+          const target = findInteractable(hit);
+          const directPointer = hit instanceof Element ? hit.closest('[data-pointer-interactive]') : null;
+          if (target instanceof HTMLInputElement && target.type === 'range') {
+            const geom = this._getRangeGeometry(target);
+            this._axisLock = geom.isVertical
+              ? { axis: 'y', fixedX: geom.centerX, minY: geom.trackStart, maxY: geom.trackEnd }
+              : { axis: 'x', fixedY: geom.centerY, minX: geom.trackStart, maxX: geom.trackEnd };
+            this._draggingRange = target;
+            this._setPosition(this.x, this.y, true, false);
+          } else if (target instanceof HTMLElement && target.getAttribute('role') === 'slider') {
+            const rect = target.getBoundingClientRect();
+            const isVertical = target.getAttribute('aria-orientation') === 'vertical';
+            this._axisLock = isVertical
+              ? { axis: 'y', fixedX: Math.max(rect.left, Math.min(rect.right, this.x)), minY: rect.top, maxY: rect.bottom }
+              : { axis: 'x', fixedY: Math.max(rect.top, Math.min(rect.bottom, this.y)), minX: rect.left, maxX: rect.right };
+            target.focus({ preventScroll: true });
+            this._draggingPointerTarget = hit instanceof Element ? hit : target;
+            this._setPosition(this.x, this.y, true, false);
+            this._dispatchPointerEvent(this._draggingPointerTarget, 'pointerdown');
+          } else if (directPointer) {
+            if (directPointer instanceof HTMLElement) {
+              directPointer.focus({ preventScroll: true });
+            }
+            if (directPointer.getAttribute('role') === 'separator') {
+              const isVerticalBar = directPointer.getAttribute('aria-orientation') === 'vertical';
+              this._axisLock = isVerticalBar
+                ? { axis: 'x', fixedY: this.y }
+                : { axis: 'y', fixedX: this.x };
+            }
+            const nowClick = performance.now();
+            const isDblClick =
+              this._lastClickTarget === directPointer &&
+              nowClick - this._lastClickAt <= 350 &&
+              Math.hypot(this.x - this._lastClickX, this.y - this._lastClickY) <= 12;
+            this._lastClickTarget = directPointer;
+            this._lastClickAt = nowClick;
+            this._lastClickX = this.x;
+            this._lastClickY = this.y;
+
+            this._draggingPointerTarget = directPointer;
+            this._dispatchPointerEvent(this._draggingPointerTarget, 'pointerdown');
+            this._updateCursorShape();
+
+            if (isDblClick) {
+              this._lastClickAt = 0;
+              directPointer.dispatchEvent(
+                new MouseEvent('dblclick', {
+                  bubbles: true,
+                  cancelable: true,
+                  clientX: this.x,
+                  clientY: this.y,
+                  button: 0,
+                })
+              );
+            }
+          } else if (target instanceof HTMLElement) {
+            target.focus({ preventScroll: true });
+            if (target instanceof HTMLSelectElement) {
+              this._openSelectMenu(target);
+            } else {
+              target.click();
+            }
           }
         }
       } else if (!clickPressed && this._prevClick) {
         this._el.classList.remove('ds-cursor--pressed');
         this._draggingRange = null;
+        this._axisLock = null;
         if (this._draggingPointerTarget) {
           this._dispatchPointerEvent(this._draggingPointerTarget, 'pointerup');
           this._draggingPointerTarget = null;
         }
+        this._updateCursorShape();
       }
       this._prevClick = clickPressed;
 
       const dpadDir = (buttons.dpadRight ? 1 : 0) - (buttons.dpadLeft ? 1 : 0);
-      const isRangeHover =
-        this._hoveredEl instanceof HTMLInputElement && this._hoveredEl.type === 'range';
-      const isSliderRoleHover =
-        this._hoveredEl instanceof HTMLElement &&
-        this._hoveredEl.getAttribute('role') === 'slider';
+      const hitAtCursor = document.elementFromPoint(this.x, this.y);
       const pointerCandidate =
         this._draggingPointerTarget ||
         this._lastPointerHit ||
-        document.elementFromPoint(this.x, this.y);
+        hitAtCursor;
       const directPointerEl =
         pointerCandidate instanceof Element && pointerCandidate.hasAttribute('data-pointer-interactive')
           ? pointerCandidate
           : null;
-      if (dpadDir !== 0 && (isRangeHover || isSliderRoleHover || directPointerEl)) {
-        const nudge = () => {
-          if (isRangeHover) {
-            this._nudgeRange(/** @type {HTMLInputElement} */ (this._hoveredEl), dpadDir);
-          } else {
-            const keyTarget = isSliderRoleHover ? this._hoveredEl : directPointerEl;
-            if (keyTarget) {
-              keyTarget.dispatchEvent(
+
+      if (dpadDir !== 0 && !this._selectMenu) {
+        const directCtrl =
+          this._findDirectTileControl(this._hoveredEl) ||
+          this._findDirectTileControl(hitAtCursor);
+        const directRadioGroup =
+          directCtrl instanceof HTMLElement && directCtrl.getAttribute('role') === 'radiogroup'
+            ? directCtrl
+            : null;
+        const rangeEl = directRadioGroup
+          ? null
+          : (directCtrl instanceof HTMLInputElement && directCtrl.type === 'range'
+              ? directCtrl
+              : !directCtrl
+                ? (this._findAssociatedRange(this._hoveredEl) ||
+                    this._findAssociatedRange(hitAtCursor))
+                : null);
+        const sliderRoleEl = directRadioGroup || rangeEl
+          ? null
+          : (directCtrl instanceof HTMLElement && directCtrl.getAttribute('role') === 'slider'
+              ? directCtrl
+              : !directCtrl
+                ? (this._findAssociatedSliderRole(this._hoveredEl) ||
+                    this._findAssociatedSliderRole(hitAtCursor))
+                : null);
+
+        if (directRadioGroup) {
+          if (dpadDir !== this._prevDpadDir) {
+            this._nudgeRadioGroup(directRadioGroup, dpadDir);
+          }
+        } else if (rangeEl || sliderRoleEl || directPointerEl) {
+          const nudge = () => {
+            if (rangeEl) {
+              this._nudgeRange(rangeEl, dpadDir);
+            } else if (sliderRoleEl) {
+              sliderRoleEl.focus({ preventScroll: true });
+              sliderRoleEl.dispatchEvent(
+                new KeyboardEvent('keydown', {
+                  key: dpadDir > 0 ? 'ArrowRight' : 'ArrowLeft',
+                  bubbles: true,
+                  cancelable: true,
+                })
+              );
+              this._snapToSliderHandle(sliderRoleEl);
+            } else if (directPointerEl) {
+              directPointerEl.dispatchEvent(
                 new KeyboardEvent('keydown', {
                   key: dpadDir > 0 ? 'ArrowRight' : 'ArrowLeft',
                   bubbles: true,
@@ -498,29 +1120,84 @@ export class DualSenseCursor {
                 })
               );
             }
+          };
+          const now = performance.now();
+          if (dpadDir !== this._prevDpadDir) {
+            this._dpadHoldStartAt = now;
+            this._dpadLastRepeatAt = now;
+            nudge();
+          } else if (now - this._dpadHoldStartAt >= 280 && now - this._dpadLastRepeatAt >= 65) {
+            this._dpadLastRepeatAt = now;
+            nudge();
           }
-        };
-        const now = performance.now();
-        if (dpadDir !== this._prevDpadDir) {
-          this._dpadHoldStartAt = now;
-          this._dpadLastRepeatAt = now;
-          nudge();
-        } else if (now - this._dpadHoldStartAt >= 280 && now - this._dpadLastRepeatAt >= 65) {
-          this._dpadLastRepeatAt = now;
-          nudge();
         }
       }
       this._prevDpadDir = dpadDir;
 
       const dpadY = (buttons.dpadDown ? 1 : 0) - (buttons.dpadUp ? 1 : 0);
-      if (dpadY !== 0 && dpadY !== this._prevDpadY && directPointerEl) {
-        directPointerEl.dispatchEvent(
-          new KeyboardEvent('keydown', {
-            key: dpadY > 0 ? 'ArrowDown' : 'ArrowUp',
-            bubbles: true,
-            cancelable: true,
-          })
-        );
+      if (dpadY !== 0) {
+        const now = performance.now();
+        if (this._selectMenu) {
+          if (dpadY !== this._prevDpadY) {
+            this._dpadYHoldStartAt = now;
+            this._dpadYLastRepeatAt = now;
+            this._moveSelectMenuHighlight(dpadY);
+          } else if (now - this._dpadYHoldStartAt >= 280 && now - this._dpadYLastRepeatAt >= 95) {
+            this._dpadYLastRepeatAt = now;
+            this._moveSelectMenuHighlight(dpadY);
+          }
+        } else {
+          const tileControls =
+            this._getTileControls(this._hoveredEl).length >= 2
+              ? this._getTileControls(this._hoveredEl)
+              : this._getTileControls(hitAtCursor);
+          const selectEl = tileControls.length >= 2
+            ? null
+            : (this._findAssociatedSelect(this._hoveredEl) ||
+                this._findAssociatedSelect(hitAtCursor));
+          if (tileControls.length >= 2) {
+            if (dpadY !== this._prevDpadY) {
+              this._dpadYHoldStartAt = now;
+              this._dpadYLastRepeatAt = now;
+              const directCtrl =
+                this._findDirectTileControl(this._hoveredEl) ||
+                this._findDirectTileControl(hitAtCursor);
+              const curIdx = directCtrl ? tileControls.indexOf(directCtrl) : -1;
+              const nextIdx = curIdx === -1
+                ? (dpadY > 0 ? 0 : tileControls.length - 1)
+                : Math.max(0, Math.min(tileControls.length - 1, curIdx + dpadY));
+              this._snapToTileControl(tileControls[nextIdx]);
+            }
+          } else if (selectEl) {
+            if (dpadY !== this._prevDpadY) {
+              this._dpadYHoldStartAt = now;
+              this._dpadYLastRepeatAt = now;
+              this._openSelectMenu(selectEl);
+            }
+          } else if (directPointerEl) {
+            const nudgeY = () => {
+              directPointerEl.dispatchEvent(
+                new KeyboardEvent('keydown', {
+                  key: dpadY > 0 ? 'ArrowDown' : 'ArrowUp',
+                  bubbles: true,
+                  cancelable: true,
+                })
+              );
+            };
+            if (dpadY !== this._prevDpadY) {
+              this._dpadYHoldStartAt = now;
+              this._dpadYLastRepeatAt = now;
+              nudgeY();
+            } else if (
+              directPointerEl.getAttribute('role') === 'separator' &&
+              now - this._dpadYHoldStartAt >= 280 &&
+              now - this._dpadYLastRepeatAt >= 65
+            ) {
+              this._dpadYLastRepeatAt = now;
+              nudgeY();
+            }
+          }
+        }
       }
       this._prevDpadY = dpadY;
     }
@@ -537,8 +1214,11 @@ export class DualSenseCursor {
     window.removeEventListener('pointerup', this._onPointerUp);
     window.removeEventListener('pointercancel', this._onPointerUp);
     window.removeEventListener('resize', this._onResize);
+    window.removeEventListener('scroll', this._onScroll);
+    window.removeEventListener('keydown', this._onKeyDown);
     window.removeEventListener('blur', this._onFocusLost);
     document.removeEventListener('visibilitychange', this._onFocusLost);
+    this._closeSelectMenu(false);
     this._setVisible(false);
     this._el.remove();
   }

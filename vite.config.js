@@ -18,7 +18,12 @@ function resolvePackageDir(pkgName) {
 function staticAssetsPlugin() {
   const ortPkg = resolvePackageDir("onnxruntime-web");
   const ortDist = ortPkg ? join(ortPkg, "dist") : null;
-  const ortFiles = ["ort-wasm-simd-threaded.wasm", "ort-wasm-simd-threaded.mjs"];
+  const ortFiles = [
+    "ort-wasm-simd-threaded.wasm",
+    "ort-wasm-simd-threaded.mjs",
+    "ort-wasm-simd-threaded.jsep.wasm",
+    "ort-wasm-simd-threaded.jsep.mjs",
+  ];
 
   const bpPkg = resolvePackageDir("@spotify/basic-pitch");
   const bpModelDir = bpPkg ? join(bpPkg, "model") : null;

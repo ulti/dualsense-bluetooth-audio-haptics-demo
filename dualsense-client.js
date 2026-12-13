@@ -273,6 +273,7 @@ export class DualSenseClient extends EventTarget {
     this.isReady = false;
     this.hidDevice = null;
     this._isConnecting = false;
+    this._isDisconnecting = false;
     this._resolveHidReady = null;
     this._resolveHidDisconnected = null;
     this._registeredAudioContexts = new WeakSet();
@@ -292,7 +293,7 @@ export class DualSenseClient extends EventTarget {
       isLightsEnabled: true,
       currentVolume: 80,
       currentHaptics: 50,
-      currentLightsInterval: 1000 / 20,
+      currentLightsInterval: 0,
       currentTarget: 'speaker',
       framesPerPacket: 1,
       lights: { rgb: [0, 0, 0], playerLights: [0, 0, 0, 0, 0], muteLight: 0 },
@@ -473,21 +474,26 @@ export class DualSenseClient extends EventTarget {
    * @returns {Promise<void>}
    */
   async disconnect() {
-    if (!this.hidDevice) return;
+    if (!this.hidDevice || this._isDisconnecting) return;
+    this._isDisconnecting = true;
     const device = this.hidDevice;
-    if (this.worker) {
-      await new Promise((resolve) => {
-        this._resolveHidDisconnected = resolve;
-        this.worker.postMessage({ action: 'disconnect-hid' });
-      });
-    }
-    if (device.opened) {
-      try { await device.close(); } catch (e) {}
-    }
-    try { await device.forget(); } catch (e) {}
     this.hidDevice = null;
-    this._emitLog('Disconnected from device.');
-    this.dispatchEvent(new CustomEvent('disconnect', { detail: { manual: true } }));
+    try {
+      if (this.worker) {
+        await new Promise((resolve) => {
+          this._resolveHidDisconnected = resolve;
+          this.worker.postMessage({ action: 'disconnect-hid' });
+        });
+      }
+      if (device.opened) {
+        try { await device.close(); } catch (e) {}
+      }
+      try { await device.forget(); } catch (e) {}
+      this._emitLog('Disconnected from device.');
+      this.dispatchEvent(new CustomEvent('disconnect', { detail: { manual: true } }));
+    } finally {
+      this._isDisconnecting = false;
+    }
   }
 
   async _onConnect(device) {
