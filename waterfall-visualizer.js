@@ -1,6 +1,10 @@
 import { freqToX, midiToXBounds, FREQ_MIN, FREQ_MAX, LOG_DENOM, PIANO_MIN_MIDI, PIANO_MAX_MIDI, NoteVisual } from './pitch-utils.js';
 
 const BLACK_KEY_CLASSES = new Set([1, 3, 6, 8, 10]);
+const SEMITONE_DOWN = Math.pow(2, -0.5 / 12);
+const SEMITONE_UP = Math.pow(2, 0.5 / 12);
+const NOTE_GREEN_BASE = [0.012, 1.0, 0.14];
+const MAGENTA_BASE = [1.0, 0.014, 0.64];
 const SPECTRO_RGB = Array.from({ length: 256 }, (_, b) => {
   const lum = Math.round(15 + (b / 255) * 125);
   return `rgb(${lum}, ${lum}, ${lum})`;
@@ -43,7 +47,6 @@ export class WaterfallVisualizer {
     this.pixelsPerSecond = 220 / 3.5; // constant vertical scroll speed (~62.9 px/s -> 3.5s at 220px)
     this.soundWaveSpeedPxPerSec = 4500; // rapid acoustic shockwave (~49ms across 220px, ~98ms at 440px)
     this.spectroHistoryHeight = 1400; // retain ~22s of scrolling history so full-screen scroll immediately reveals recent past
-    this.topClipPx = 0; // pixels occluded at top of canvas by scroll-curtain header
     this.timeWindow = 3.5; // seconds visible on vertical scroll (scales dynamically with height)
     this.showFft = true;
     this.showNotes = true;
@@ -87,7 +90,29 @@ export class WaterfallVisualizer {
     this.spectroCtx = this.spectroCanvas.getContext('2d');
     this.lastSpectroTime = null;
     this.spectroScrollAccum = 0;
-    this._lastRenderTime = 0;
+
+    // Reusable scratch state & bin-to-X LUT to avoid per-frame allocations/log10 churn
+    this._hdrRgbScratch = [0, 0, 0];
+    this._hdrRgbScratch2 = [0, 0, 0];
+    this._driveSampleScratch = { impact: 0, anticipation: 0, intensity: 0, continuousDrive: 0, totalDrive: 0 };
+    this._driveRows = Array.from({ length: 81 }, () => ({
+      impact: 0,
+      anticipation: 0,
+      intensity: 0,
+      continuousDrive: 0,
+      totalDrive: 0,
+    }));
+    this._driveProfile = {
+      rows: this._driveRows,
+      steps: 16,
+      height: 1,
+      bottom: this._driveRows[16],
+      sampleAtY: (y) => this._sampleDriveProfileAtY(y),
+    };
+    this._binNextXKey = '';
+    this._binNextXCache = null;
+    this._binMinIndex = 0;
+    this._binMaxIndex = 0;
 
     // Offscreen light-map for combining Notes & Fundamental Frequency before
     // multiplicative (overlay) highlighting over the grayscale spectrogram
@@ -300,8 +325,9 @@ export class WaterfallVisualizer {
 
     const ctx = this.pianoCtx;
     ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, width, height);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, targetW, targetH);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const { whiteKeys, blackKeys, bh } = this._computePianoLayout(width, height);
     const sampleDullSharkRgb = (xPos) => {
@@ -490,7 +516,7 @@ export class WaterfallVisualizer {
    * at an effective evaluation time `evalTime` (delayed by distance from the bottom
    * sound source to emulate the speed of sound across a large audience).
    */
-  _getLiveMusicalDrive(evalTime) {
+  _getLiveMusicalDrive(evalTime, out = null) {
     let impact = 0;
     let anticipation = 0;
 
@@ -544,7 +570,37 @@ export class WaterfallVisualizer {
     // Overall normalized pulse for secondary UI accents (baseline onset flashes, alpha lift)
     const totalDrive = Math.max(0, Math.min(1, continuousDrive + impact * (1 - continuousDrive * 0.52)));
 
+    if (out) {
+      out.impact = impact;
+      out.anticipation = anticipation;
+      out.intensity = intensity;
+      out.continuousDrive = continuousDrive;
+      out.totalDrive = totalDrive;
+      return out;
+    }
     return { impact, anticipation, intensity, continuousDrive, totalDrive };
+  }
+
+  _sampleDriveProfileAtY(y) {
+    const profile = this._driveProfile;
+    const safeH = profile.height;
+    const steps = profile.steps;
+    const rows = profile.rows;
+    const clamped = Math.max(0, Math.min(safeH, y));
+    const f = (clamped / safeH) * steps;
+    const i0 = Math.floor(f);
+    const i1 = Math.min(steps, i0 + 1);
+    const t = f - i0;
+    const a = rows[i0];
+    if (t <= 1e-4 || i0 === i1) return a;
+    const b = rows[i1];
+    const s = this._driveSampleScratch;
+    s.impact = a.impact + (b.impact - a.impact) * t;
+    s.anticipation = a.anticipation + (b.anticipation - a.anticipation) * t;
+    s.intensity = a.intensity + (b.intensity - a.intensity) * t;
+    s.continuousDrive = a.continuousDrive + (b.continuousDrive - a.continuousDrive) * t;
+    s.totalDrive = a.totalDrive + (b.totalDrive - a.totalDrive) * t;
+    return s;
   }
 
   /**
@@ -556,30 +612,17 @@ export class WaterfallVisualizer {
     const safeH = Math.max(1, height);
     const steps = Math.max(16, Math.min(80, Math.ceil(safeH / 8)));
     const speed = Math.max(120, this.soundWaveSpeedPxPerSec || 1050);
-    const rows = new Array(steps + 1);
+    const rows = this._driveRows;
     for (let i = 0; i <= steps; i++) {
       const y = (i / steps) * safeH;
       const delaySec = Math.max(0, safeH - y) / speed;
-      rows[i] = this._getLiveMusicalDrive(now - delaySec);
+      this._getLiveMusicalDrive(now - delaySec, rows[i]);
     }
-    const sampleAtY = (y) => {
-      const clamped = Math.max(0, Math.min(safeH, y));
-      const f = (clamped / safeH) * steps;
-      const i0 = Math.floor(f);
-      const i1 = Math.min(steps, i0 + 1);
-      const t = f - i0;
-      const a = rows[i0];
-      if (t <= 1e-4 || i0 === i1) return a;
-      const b = rows[i1];
-      return {
-        impact: a.impact + (b.impact - a.impact) * t,
-        anticipation: a.anticipation + (b.anticipation - a.anticipation) * t,
-        intensity: a.intensity + (b.intensity - a.intensity) * t,
-        continuousDrive: a.continuousDrive + (b.continuousDrive - a.continuousDrive) * t,
-        totalDrive: a.totalDrive + (b.totalDrive - a.totalDrive) * t,
-      };
-    };
-    return { rows, steps, height: safeH, bottom: rows[steps], sampleAtY };
+    const profile = this._driveProfile;
+    profile.steps = steps;
+    profile.height = safeH;
+    profile.bottom = rows[steps];
+    return profile;
   }
 
   /**
@@ -589,11 +632,10 @@ export class WaterfallVisualizer {
    * (1 - exp(-L)), and encodes to sRGB gamma. Strong light naturally clips primary channels first
    * and blows out into a searing white-hot core at peak exposure.
    */
-  _hdrSensorRgb(exposure, baseRgb) {
+  _hdrSensorRgb(exposure, baseRgb, out = this._hdrRgbScratch) {
     const satFactor = exposure / (exposure + 6.5);
     const bleed = 0.014 * exposure * satFactor * satFactor;
     const invGamma = 1 / 2.2;
-    const out = [0, 0, 0];
     for (let c = 0; c < 3; c++) {
       const lin = exposure * baseRgb[c] + bleed;
       const compressed = 1 - Math.exp(-Math.max(0, lin));
@@ -612,10 +654,30 @@ export class WaterfallVisualizer {
     const impactHeat = driveState.impact * (0.25 + 0.75 * Math.pow(detStrength, 1.2));
     const drive = Math.max(0, Math.min(1, driveState.continuousDrive * (0.55 + 0.45 * detStrength) + impactHeat * 0.78));
     const exposure = Math.pow(2, 0.9 + drive * 4.5);
-    const [r, g, b] = this._hdrSensorRgb(exposure, [0.012, 1.0, 0.14]);
+    const rgb = this._hdrSensorRgb(exposure, NOTE_GREEN_BASE, this._hdrRgbScratch);
     const baseAlpha = Math.min(0.92, 0.58 + 0.34 * confidence);
     const alpha = Math.min(1.0, baseAlpha + drive * (1.0 - baseAlpha));
-    return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+    return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha.toFixed(3)})`;
+  }
+
+  _getBinNextXLut(width, fftSize, frequencyBinCount) {
+    const key = `${width}|${fftSize}|${frequencyBinCount}|${this.sampleRate}`;
+    if (this._binNextXKey === key && this._binNextXCache) {
+      return this._binNextXCache;
+    }
+    const barWidthHz = this.sampleRate / fftSize;
+    const minIndex = Math.min(frequencyBinCount, Math.round(FREQ_MIN / barWidthHz));
+    const maxIndex = Math.min(frequencyBinCount, Math.round(FREQ_MAX / barWidthHz));
+    const lut = new Int32Array(Math.max(0, maxIndex - minIndex));
+    const scale = width / LOG_DENOM;
+    for (let i = minIndex; i < maxIndex; i++) {
+      lut[i - minIndex] = Math.round(Math.log10(((i + 1) * barWidthHz) / FREQ_MIN) * scale);
+    }
+    this._binNextXKey = key;
+    this._binNextXCache = lut;
+    this._binMinIndex = minIndex;
+    this._binMaxIndex = maxIndex;
+    return lut;
   }
 
   /**
@@ -663,7 +725,8 @@ export class WaterfallVisualizer {
         this._pitchPulseSprites[lvl] = sprite;
       }
     }
-    const idx = Math.max(0, Math.min(levels - 1, Math.round(drive * (levels - 1))));
+    const safeDrive = Number.isFinite(drive) ? drive : 0;
+    const idx = Math.max(0, Math.min(levels - 1, Math.round(safeDrive * (levels - 1))));
     return this._pitchPulseSprites[idx];
   }
 
@@ -1004,6 +1067,7 @@ export class WaterfallVisualizer {
     const now = currentAudioTime;
     this._lastRenderTime = now;
     const ctx = this.ctx;
+    if (!ctx) return;
 
     // 1. Background clear
     ctx.fillStyle = 'rgb(15, 18, 30)';
@@ -1012,78 +1076,81 @@ export class WaterfallVisualizer {
     // 1b. Scrolling Grayscale Spectrogram (behind FFT bars and pitch waterfall)
     //     Stored in a taller history buffer (targetSpectroH) anchored at the bottom so
     //     dragging the display taller immediately reveals recent spectrogram history without stretching.
+    let binNextXLut = null;
     if (this.analyserNode && this.dataArray) {
       this.analyserNode.getByteFrequencyData(this.dataArray);
+      binNextXLut = this._getBinNextXLut(width, this.analyserNode.fftSize, this.analyserNode.frequencyBinCount);
 
-      if (this.spectroCanvas.width !== width || this.spectroCanvas.height < targetSpectroH) {
-        const oldW = this.spectroCanvas.width;
-        const oldH = this.spectroCanvas.height;
-        let prevCopy = null;
-        if (oldW > 0 && oldH > 0) {
-          prevCopy = document.createElement('canvas');
-          prevCopy.width = oldW;
-          prevCopy.height = oldH;
-          const pCtx = prevCopy.getContext('2d');
-          if (pCtx) {
-            pCtx.drawImage(this.spectroCanvas, 0, 0);
-          }
-        }
-        this.spectroCanvas.width = width;
-        this.spectroCanvas.height = targetSpectroH;
-        this.spectroCtx.fillStyle = 'rgb(15, 18, 30)';
-        this.spectroCtx.fillRect(0, 0, width, targetSpectroH);
-        if (prevCopy) {
-          // Anchor existing history to the bottom (now) at 1:1 vertical pixel scale
-          this.spectroCtx.drawImage(prevCopy, 0, 0, oldW, oldH, 0, targetSpectroH - oldH, width, oldH);
-        } else {
-          this.lastSpectroTime = now;
-          this.spectroScrollAccum = 0;
-        }
-      }
-
-      const spectroH = this.spectroCanvas.height;
-      if (this.lastSpectroTime === null) {
-        this.lastSpectroTime = now;
-      }
-      const elapsed = Math.max(0, Math.min(0.2, now - this.lastSpectroTime));
-      this.lastSpectroTime = now;
-      this.spectroScrollAccum += elapsed * this.pixelsPerSecond;
-
-      const shift = Math.floor(this.spectroScrollAccum);
-      if (shift >= 1) {
-        this.spectroScrollAccum -= shift;
-        const sCtx = this.spectroCtx;
-        if (shift < spectroH) {
-          sCtx.drawImage(this.spectroCanvas, 0, shift, width, spectroH - shift, 0, 0, width, spectroH - shift);
-        }
-
-        const barWidthHz = this.sampleRate / this.analyserNode.fftSize;
-        const minIndex = Math.min(this.analyserNode.frequencyBinCount, Math.round(FREQ_MIN / barWidthHz));
-        const maxIndex = Math.min(this.analyserNode.frequencyBinCount, Math.round(FREQ_MAX / barWidthHz));
-
-        sCtx.fillStyle = 'rgb(15, 18, 30)';
-        sCtx.fillRect(0, spectroH - shift, width, shift);
-
-        let x = 0;
-        let peakByte = 0;
-        for (let i = minIndex; i < maxIndex; ++i) {
-          const b = this.dataArray[i];
-          if (b > peakByte) peakByte = b;
-          const nextX = Math.round(Math.log10((i + 1) * barWidthHz / FREQ_MIN) * width / LOG_DENOM);
-          if (nextX > x || i === maxIndex - 1) {
-            if (peakByte > 2) {
-              sCtx.fillStyle = SPECTRO_RGB[peakByte];
-              sCtx.fillRect(x, spectroH - shift, Math.max(1, nextX - x), shift);
+      if (this.spectroCtx) {
+        if (this.spectroCanvas.width !== width || this.spectroCanvas.height < targetSpectroH) {
+          const oldW = this.spectroCanvas.width;
+          const oldH = this.spectroCanvas.height;
+          let prevCopy = null;
+          if (oldW > 0 && oldH > 0) {
+            prevCopy = document.createElement('canvas');
+            prevCopy.width = oldW;
+            prevCopy.height = oldH;
+            const pCtx = prevCopy.getContext('2d');
+            if (pCtx) {
+              pCtx.drawImage(this.spectroCanvas, 0, 0);
             }
-            x = nextX;
-            peakByte = 0;
+          }
+          this.spectroCanvas.width = width;
+          this.spectroCanvas.height = targetSpectroH;
+          this.spectroCtx.fillStyle = 'rgb(15, 18, 30)';
+          this.spectroCtx.fillRect(0, 0, width, targetSpectroH);
+          if (prevCopy) {
+            // Anchor existing history to the bottom (now) at 1:1 vertical pixel scale
+            this.spectroCtx.drawImage(prevCopy, 0, 0, oldW, oldH, 0, targetSpectroH - oldH, width, oldH);
+          } else {
+            this.lastSpectroTime = now;
+            this.spectroScrollAccum = 0;
           }
         }
-      }
 
-      // Blit only the visible bottom `height` rows (most recent `this.timeWindow` seconds)
-      if (this.spectroCanvas.width > 0 && this.spectroCanvas.height > 0) {
-        ctx.drawImage(this.spectroCanvas, 0, spectroH - height, width, height, 0, 0, width, height);
+        const spectroH = this.spectroCanvas.height;
+        if (this.lastSpectroTime === null) {
+          this.lastSpectroTime = now;
+        }
+        const elapsed = Math.max(0, Math.min(0.2, now - this.lastSpectroTime));
+        this.lastSpectroTime = now;
+        this.spectroScrollAccum += elapsed * this.pixelsPerSecond;
+
+        const shift = Math.floor(this.spectroScrollAccum);
+        if (shift >= 1) {
+          this.spectroScrollAccum -= shift;
+          const sCtx = this.spectroCtx;
+          if (shift < spectroH) {
+            sCtx.drawImage(this.spectroCanvas, 0, shift, width, spectroH - shift, 0, 0, width, spectroH - shift);
+          }
+
+          const minIndex = this._binMinIndex;
+          const maxIndex = this._binMaxIndex;
+
+          sCtx.fillStyle = 'rgb(15, 18, 30)';
+          sCtx.fillRect(0, spectroH - shift, width, shift);
+
+          let x = 0;
+          let peakByte = 0;
+          for (let i = minIndex; i < maxIndex; ++i) {
+            const b = this.dataArray[i];
+            if (b > peakByte) peakByte = b;
+            const nextX = binNextXLut[i - minIndex];
+            if (nextX > x || i === maxIndex - 1) {
+              if (peakByte > 2) {
+                sCtx.fillStyle = SPECTRO_RGB[peakByte];
+                sCtx.fillRect(x, spectroH - shift, Math.max(1, nextX - x), shift);
+              }
+              x = nextX;
+              peakByte = 0;
+            }
+          }
+        }
+
+        // Blit only the visible bottom `height` rows (most recent `this.timeWindow` seconds)
+        if (this.spectroCanvas.width >= width && this.spectroCanvas.height >= height) {
+          ctx.drawImage(this.spectroCanvas, 0, spectroH - height, width, height, 0, 0, width, height);
+        }
       }
     }
 
@@ -1138,9 +1205,16 @@ export class WaterfallVisualizer {
         this.overlayCanvas.height = height;
       }
       const oCtx = this.overlayCtx;
-      oCtx.clearRect(0, 0, width, height);
-      oCtx.save();
-      oCtx.globalCompositeOperation = 'screen';
+      let hasOverlayContent = false;
+      let overlayCleared = false;
+      const ensureOverlayReady = (compOp) => {
+        if (!overlayCleared) {
+          oCtx.clearRect(0, 0, width, height);
+          oCtx.save();
+          overlayCleared = true;
+        }
+        oCtx.globalCompositeOperation = compOp;
+      };
 
       if (this.showNotes) {
         const activeNoteType = this.noteMode;
@@ -1156,6 +1230,9 @@ export class WaterfallVisualizer {
           const yBottom = Math.min(height, Math.max(rawYBottom, rawYTop + 2));
           const noteHeight = yBottom - yTop;
           if (noteHeight <= 0.25) continue;
+
+          ensureOverlayReady('screen');
+          hasOverlayContent = true;
 
           if (noteHeight <= 10) {
             oCtx.fillStyle = this._noteRgba(driveProfile.sampleAtY(0.5 * (yTop + yBottom)), note.confidence);
@@ -1175,9 +1252,6 @@ export class WaterfallVisualizer {
 
       if (this.showF0) {
         const expectedF0Type = this.f0Mode;
-        // Use source-over so the magenta Gaussian distribution wins cleanly over green Notes
-        // right at the pitch peak (instead of adding green + magenta into flat gray)
-        oCtx.globalCompositeOperation = 'source-over';
 
         for (const note of this.notes) {
           if (note.type !== expectedF0Type) continue;
@@ -1186,9 +1260,11 @@ export class WaterfallVisualizer {
           if (!points || points.length === 0) continue;
 
           const pruneCutoff = now - retentionWindow;
-          while (points.length > 2 && points[1].time < pruneCutoff) {
-            points.shift();
+          let pruneCount = 0;
+          while (points.length - pruneCount > 2 && points[pruneCount + 1].time < pruneCutoff) {
+            pruneCount++;
           }
+          if (pruneCount > 0) points.splice(0, pruneCount);
           if (now - (note.endTime ?? now) > this.timeWindow) continue;
 
           const samples = [];
@@ -1197,8 +1273,8 @@ export class WaterfallVisualizer {
             const pt = points[i];
             const y = this.timeToY(pt.time, now, height);
             const x = freqToX(pt.pitchHz, width);
-            const fLeft = pt.pitchHz * Math.pow(2, -0.5 / 12);
-            const fRight = pt.pitchHz * Math.pow(2, 0.5 / 12);
+            const fLeft = pt.pitchHz * SEMITONE_DOWN;
+            const fRight = pt.pitchHz * SEMITONE_UP;
             const semitoneW = Math.max(6, freqToX(fRight, width) - freqToX(fLeft, width));
             const conf = pt.confidence ?? note.confidence ?? 0.8;
             confSum += conf;
@@ -1236,6 +1312,10 @@ export class WaterfallVisualizer {
             const s1 = samples[i];
             const dy = s1.y - s0.y;
             if (dy <= 0.1) continue;
+            // Use source-over so the magenta Gaussian distribution wins cleanly over green Notes
+            ensureOverlayReady('source-over');
+            hasOverlayContent = true;
+
             const dx = Math.abs(s1.x - s0.x);
             const steps = (dx > 2.5 || dy > 10)
               ? Math.min(20, Math.ceil(Math.max(dx / 2.5, dy / 10)))
@@ -1265,93 +1345,98 @@ export class WaterfallVisualizer {
         }
       }
 
-      oCtx.restore();
+      if (overlayCleared) {
+        oCtx.restore();
+      }
 
-      // 2a. Crisp multiplicative highlight directly over the grayscale spectrogram
-      ctx.save();
-      ctx.globalCompositeOperation = 'overlay';
-      ctx.drawImage(this.overlayCanvas, 0, 0);
-      ctx.restore();
-
-      // 2b. Spectral-masked HDR core boost + optical bloom/bleed (propagates upward with the sound wave)
-      if (this.bloomCtx && this.bloomWideCtx && this.spectroCanvas.width > 0 && this.spectroCanvas.height > 0) {
-        const bw = Math.max(1, Math.ceil(width / 2));
-        const bh = Math.max(1, Math.ceil(height / 2));
-        if (this.bloomCanvas.width !== bw || this.bloomCanvas.height !== bh) {
-          this.bloomCanvas.width = bw;
-          this.bloomCanvas.height = bh;
-        }
-        const bCtx = this.bloomCtx;
-        bCtx.save();
-        bCtx.clearRect(0, 0, bw, bh);
-        // Crush empty dark spectrogram floor (rgb(15,18,30)) to 0 while lifting real spectral ridges
-        const spectroSy = Math.max(0, this.spectroCanvas.height - height);
-        bCtx.filter = 'contrast(1.48) brightness(1.95)';
-        bCtx.drawImage(this.spectroCanvas, 0, spectroSy, width, height, 0, 0, bw, bh);
-        bCtx.filter = 'none';
-        // Mask strictly to detected Notes & Fundamental Frequency shapes
-        bCtx.globalCompositeOperation = 'destination-in';
-        bCtx.drawImage(this.overlayCanvas, 0, 0, bw, bh);
-        // Multiply by the HDR green / magenta / white-hot note light-map
-        bCtx.globalCompositeOperation = 'multiply';
-        bCtx.drawImage(this.overlayCanvas, 0, 0, bw, bh);
-        // Modulate vertically by the speed-of-sound wavefront so HDR bloom physically sweeps upward
-        const waveGrad = bCtx.createLinearGradient(0, 0, 0, bh);
-        let peakBloom = 0;
-        for (let i = 0; i <= driveProfile.steps; i++) {
-          const d = driveProfile.rows[i];
-          const bd = Math.max(0, Math.min(1, d.continuousDrive * 0.65 + d.impact * 0.92));
-          if (bd > peakBloom) peakBloom = bd;
-          const gain = Math.min(1.0, 0.20 + 0.80 * Math.pow(bd, 1.1));
-          waveGrad.addColorStop(i / driveProfile.steps, `rgba(255, 255, 255, ${gain.toFixed(3)})`);
-        }
-        bCtx.globalCompositeOperation = 'destination-in';
-        bCtx.fillStyle = waveGrad;
-        bCtx.fillRect(0, 0, bw, bh);
-        bCtx.restore();
-
+      if (hasOverlayContent) {
+        // 2a. Crisp multiplicative highlight directly over the grayscale spectrogram
         ctx.save();
-        ctx.globalCompositeOperation = 'lighter';
-
-        // Crisp HDR core push: drives highlighted spectral ridges to white where the wavefront passes
-        ctx.globalAlpha = 1.0;
-        ctx.drawImage(this.bloomCanvas, 0, 0, width, height);
-
-        // Tight inner optical glare (sensor charge bleed right around the moving wavefront)
-        ctx.globalAlpha = 0.90;
-        ctx.filter = 'blur(4px)';
-        ctx.drawImage(this.bloomCanvas, 0, 0, width, height);
-        ctx.filter = 'none';
-
-        // Wide atmospheric optical halo (quarter-res blur -> ~24px soft glare bleed on beat wavefront)
-        if (peakBloom > 0.04) {
-          const qw = Math.max(1, Math.ceil(width / 4));
-          const qh = Math.max(1, Math.ceil(height / 4));
-          if (this.bloomWideCanvas.width !== qw || this.bloomWideCanvas.height !== qh) {
-            this.bloomWideCanvas.width = qw;
-            this.bloomWideCanvas.height = qh;
-          }
-          const wCtx = this.bloomWideCtx;
-          wCtx.save();
-          wCtx.clearRect(0, 0, qw, qh);
-          wCtx.filter = 'blur(5px)';
-          wCtx.drawImage(this.bloomCanvas, 0, 0, qw, qh);
-          wCtx.filter = 'none';
-          wCtx.restore();
-
-          ctx.globalAlpha = Math.min(0.88, 0.12 + 0.76 * Math.pow(peakBloom, 0.75));
-          ctx.drawImage(this.bloomWideCanvas, 0, 0, width, height);
-        }
-
+        ctx.globalCompositeOperation = 'overlay';
+        ctx.drawImage(this.overlayCanvas, 0, 0);
         ctx.restore();
+
+        // 2b. Spectral-masked HDR core boost + optical bloom/bleed (propagates upward with the sound wave)
+        const sw = Math.min(width, this.spectroCanvas.width);
+        const sh = Math.min(height, this.spectroCanvas.height);
+        if (this.bloomCtx && this.bloomWideCtx && sw > 0 && sh > 0) {
+          const bw = Math.max(1, Math.ceil(width / 2));
+          const bh = Math.max(1, Math.ceil(height / 2));
+          if (this.bloomCanvas.width !== bw || this.bloomCanvas.height !== bh) {
+            this.bloomCanvas.width = bw;
+            this.bloomCanvas.height = bh;
+          }
+          const bCtx = this.bloomCtx;
+          bCtx.save();
+          bCtx.clearRect(0, 0, bw, bh);
+          // Crush empty dark spectrogram floor (rgb(15,18,30)) to 0 while lifting real spectral ridges
+          const spectroSy = Math.max(0, this.spectroCanvas.height - sh);
+          bCtx.filter = 'contrast(1.48) brightness(1.95)';
+          bCtx.drawImage(this.spectroCanvas, 0, spectroSy, sw, sh, 0, 0, bw, bh);
+          bCtx.filter = 'none';
+          // Mask strictly to detected Notes & Fundamental Frequency shapes
+          bCtx.globalCompositeOperation = 'destination-in';
+          bCtx.drawImage(this.overlayCanvas, 0, 0, bw, bh);
+          // Multiply by the HDR green / magenta / white-hot note light-map
+          bCtx.globalCompositeOperation = 'multiply';
+          bCtx.drawImage(this.overlayCanvas, 0, 0, bw, bh);
+          // Modulate vertically by the speed-of-sound wavefront so HDR bloom physically sweeps upward
+          const waveGrad = bCtx.createLinearGradient(0, 0, 0, bh);
+          let peakBloom = 0;
+          for (let i = 0; i <= driveProfile.steps; i++) {
+            const d = driveProfile.rows[i];
+            const bd = Math.max(0, Math.min(1, d.continuousDrive * 0.65 + d.impact * 0.92));
+            if (bd > peakBloom) peakBloom = bd;
+            const gain = Math.min(1.0, 0.20 + 0.80 * Math.pow(bd, 1.1));
+            waveGrad.addColorStop(i / driveProfile.steps, `rgba(255, 255, 255, ${gain.toFixed(3)})`);
+          }
+          bCtx.globalCompositeOperation = 'destination-in';
+          bCtx.fillStyle = waveGrad;
+          bCtx.fillRect(0, 0, bw, bh);
+          bCtx.restore();
+
+          ctx.save();
+          ctx.globalCompositeOperation = 'lighter';
+
+          // Crisp HDR core push: drives highlighted spectral ridges to white where the wavefront passes
+          ctx.globalAlpha = 1.0;
+          ctx.drawImage(this.bloomCanvas, 0, 0, width, height);
+
+          // Tight inner optical glare (sensor charge bleed right around the moving wavefront)
+          ctx.globalAlpha = 0.90;
+          ctx.filter = 'blur(4px)';
+          ctx.drawImage(this.bloomCanvas, 0, 0, width, height);
+          ctx.filter = 'none';
+
+          // Wide atmospheric optical halo (quarter-res blur -> ~24px soft glare bleed on beat wavefront)
+          if (peakBloom > 0.04) {
+            const qw = Math.max(1, Math.ceil(width / 4));
+            const qh = Math.max(1, Math.ceil(height / 4));
+            if (this.bloomWideCanvas.width !== qw || this.bloomWideCanvas.height !== qh) {
+              this.bloomWideCanvas.width = qw;
+              this.bloomWideCanvas.height = qh;
+            }
+            const wCtx = this.bloomWideCtx;
+            wCtx.save();
+            wCtx.clearRect(0, 0, qw, qh);
+            wCtx.filter = 'blur(5px)';
+            wCtx.drawImage(this.bloomCanvas, 0, 0, qw, qh);
+            wCtx.filter = 'none';
+            wCtx.restore();
+
+            ctx.globalAlpha = Math.min(0.88, 0.12 + 0.76 * Math.pow(peakBloom, 0.75));
+            ctx.drawImage(this.bloomWideCanvas, 0, 0, width, height);
+          }
+
+          ctx.restore();
+        }
       }
     }
 
     // 3. LAYER 2: FFT Spectrum Bars (1/3 height, amplitude-proportional transparency)
-    if (this.showFft && this.analyserNode && this.dataArray) {
-      const barWidthHz = this.sampleRate / this.analyserNode.fftSize;
-      const minIndex = Math.min(this.analyserNode.frequencyBinCount, Math.round(FREQ_MIN / barWidthHz));
-      const maxIndex = Math.min(this.analyserNode.frequencyBinCount, Math.round(FREQ_MAX / barWidthHz));
+    if (this.showFft && this.analyserNode && this.dataArray && binNextXLut) {
+      const minIndex = this._binMinIndex;
+      const maxIndex = this._binMaxIndex;
 
       this.energy += intensityEnergy;
       this.energy *= 0.9;
@@ -1364,7 +1449,7 @@ export class WaterfallVisualizer {
       for (let i = minIndex; i < maxIndex; ++i) {
         const byteVal = this.dataArray[i];
         if (byteVal > peakByte) peakByte = byteVal;
-        const nextX = Math.round(Math.log10((i + 1) * barWidthHz / FREQ_MIN) * width / LOG_DENOM);
+        const nextX = binNextXLut[i - minIndex];
         if (nextX > x || i === maxIndex - 1) {
           if (peakByte > 0) {
             const barW = Math.max(1, nextX - x);
@@ -1402,8 +1487,8 @@ export class WaterfallVisualizer {
 
         if (this.showNotes && onset.type === this.noteMode) {
           const bounds = midiToXBounds(onset.midi, width);
-          const [r, g, b] = this._hdrSensorRgb(Math.pow(2, 0.9 + onsetDrive * 5.5), [0.012, 1.0, 0.14]);
-          ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${flashAlpha.toFixed(3)})`;
+          const rgb = this._hdrSensorRgb(Math.pow(2, 0.9 + onsetDrive * 5.5), NOTE_GREEN_BASE, this._hdrRgbScratch);
+          ctx.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${flashAlpha.toFixed(3)})`;
           ctx.fillRect(bounds.x, height - 5, bounds.width, 5);
         } else if (this.showF0 && onset.type === this.f0Mode) {
           const xCenter = freqToX(onset.pitchHz, width);
@@ -1484,7 +1569,6 @@ export class WaterfallVisualizer {
     //    Rides down the exact continuous Fundamental Frequency path with vertical acoustic-wave
     //    gradients so the white-hot flash physically travels up the pitch contour from the bottom.
     if (this.showF0 && f0Contours.length > 0) {
-      const magentaBase = [1.0, 0.014, 0.64];
       ctx.save();
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
@@ -1518,10 +1602,10 @@ export class WaterfallVisualizer {
         if (spanY <= 10) {
           const td = computeTraceDrive(driveProfile.sampleAtY(0.5 * (minY + maxY)), detStrength);
           peakDrive = td;
-          const [mr, mg, mb] = this._hdrSensorRgb(Math.pow(2, 1.35 + td * 2.8), magentaBase);
-          const [cr, cg, cb] = this._hdrSensorRgb(Math.pow(2, 2.5 + td * 3.8), magentaBase);
-          outerStyle = `rgba(${mr}, ${mg}, ${mb}, ${(0.92 * confAlpha).toFixed(3)})`;
-          innerStyle = `rgba(${cr}, ${cg}, ${cb}, ${(0.88 + 0.12 * td).toFixed(3)})`;
+          const mRgb = this._hdrSensorRgb(Math.pow(2, 1.35 + td * 2.8), MAGENTA_BASE, this._hdrRgbScratch);
+          const cRgb = this._hdrSensorRgb(Math.pow(2, 2.5 + td * 3.8), MAGENTA_BASE, this._hdrRgbScratch2);
+          outerStyle = `rgba(${mRgb[0]}, ${mRgb[1]}, ${mRgb[2]}, ${(0.92 * confAlpha).toFixed(3)})`;
+          innerStyle = `rgba(${cRgb[0]}, ${cRgb[1]}, ${cRgb[2]}, ${(0.88 + 0.12 * td).toFixed(3)})`;
         } else {
           const stops = Math.max(2, Math.min(24, Math.ceil(spanY / 12)));
           const outerGrad = ctx.createLinearGradient(0, minY, 0, maxY);
@@ -1531,29 +1615,29 @@ export class WaterfallVisualizer {
             const ySample = minY + frac * spanY;
             const td = computeTraceDrive(driveProfile.sampleAtY(ySample), detStrength);
             if (td > peakDrive) peakDrive = td;
-            const [mr, mg, mb] = this._hdrSensorRgb(Math.pow(2, 1.35 + td * 2.8), magentaBase);
-            const [cr, cg, cb] = this._hdrSensorRgb(Math.pow(2, 2.5 + td * 3.8), magentaBase);
-            outerGrad.addColorStop(frac, `rgba(${mr}, ${mg}, ${mb}, ${(0.92 * confAlpha).toFixed(3)})`);
-            innerGrad.addColorStop(frac, `rgba(${cr}, ${cg}, ${cb}, ${(0.88 + 0.12 * td).toFixed(3)})`);
+            const mRgb = this._hdrSensorRgb(Math.pow(2, 1.35 + td * 2.8), MAGENTA_BASE, this._hdrRgbScratch);
+            const cRgb = this._hdrSensorRgb(Math.pow(2, 2.5 + td * 3.8), MAGENTA_BASE, this._hdrRgbScratch2);
+            outerGrad.addColorStop(frac, `rgba(${mRgb[0]}, ${mRgb[1]}, ${mRgb[2]}, ${(0.92 * confAlpha).toFixed(3)})`);
+            innerGrad.addColorStop(frac, `rgba(${cRgb[0]}, ${cRgb[1]}, ${cRgb[2]}, ${(0.88 + 0.12 * td).toFixed(3)})`);
           }
           outerStyle = outerGrad;
           innerStyle = innerGrad;
         }
 
-        // 1) Dark separation halo: keeps the pitch curve legible over bright green notes & bloom
+        // Trace the smooth spline once and stroke all 3 passes along the active path
         this._traceSmoothContour(ctx, samples);
+
+        // 1) Dark separation halo: keeps the pitch curve legible over bright green notes & bloom
         ctx.strokeStyle = `rgba(14, 5, 22, ${(0.58 * confAlpha).toFixed(3)})`;
         ctx.lineWidth = 4.6;
         ctx.stroke();
 
         // 2) Vivid electric-magenta outer contour stroke
-        this._traceSmoothContour(ctx, samples);
         ctx.strokeStyle = outerStyle;
         ctx.lineWidth = 2.4 + 0.85 * peakDrive;
         ctx.stroke();
 
         // 3) Razor-sharp bright inner filament (glowing pink off-beat -> searing white on wavefront)
-        this._traceSmoothContour(ctx, samples);
         ctx.strokeStyle = innerStyle;
         ctx.lineWidth = 1.1 + 0.35 * peakDrive;
         ctx.stroke();
@@ -1562,8 +1646,8 @@ export class WaterfallVisualizer {
         if (isActive) {
           const tip = samples[samples.length - 1];
           const tipDrive = computeTraceDrive(driveProfile.sampleAtY(tip.y), detStrength);
-          const [mr, mg, mb] = this._hdrSensorRgb(Math.pow(2, 1.35 + tipDrive * 2.8), magentaBase);
-          const [cr, cg, cb] = this._hdrSensorRgb(Math.pow(2, 2.5 + tipDrive * 3.8), magentaBase);
+          const [mr, mg, mb] = this._hdrSensorRgb(Math.pow(2, 1.35 + tipDrive * 2.8), MAGENTA_BASE, this._hdrRgbScratch);
+          const [cr, cg, cb] = this._hdrSensorRgb(Math.pow(2, 2.5 + tipDrive * 3.8), MAGENTA_BASE, this._hdrRgbScratch2);
           const radius = 3.2 + 1.6 * tipDrive;
           ctx.save();
           ctx.globalCompositeOperation = 'lighter';

@@ -108,14 +108,21 @@ export class DualSenseHapticsPolyfill {
     if (!buffer || !destination) return;
     const src = audioContext.createBufferSource();
     src.buffer = buffer;
+    let gainNode = null;
     if (intensity !== 1.0) {
-      const gainNode = audioContext.createGain();
+      gainNode = audioContext.createGain();
       gainNode.gain.value = intensity;
       src.connect(gainNode);
       gainNode.connect(destination);
     } else {
       src.connect(destination);
     }
+    src.onended = () => {
+      try { src.disconnect(); } catch {}
+      if (gainNode) {
+        try { gainNode.disconnect(); } catch {}
+      }
+    };
     src.start();
   }
 
@@ -126,50 +133,85 @@ export class DualSenseHapticsPolyfill {
    * @returns {Promise<boolean>}
    */
   async trigger(effect = 'click', options = {}) {
-    if (!this.client || !this.client.isConnected) return false;
+    try {
+      if (!this.client || !this.client.isConnected) return false;
+      if (effect == null) return false;
 
-    const audioContext = this.getAudioContext();
-    if (!audioContext) return false;
+      const audioContext = this.getAudioContext();
+      if (!audioContext || audioContext.state === 'closed') return false;
 
-    const { audioInput, hapticInput } = await this.client.attachAudioContext(audioContext);
-    if (!hapticInput) return false;
-
-    let hapticBuffer;
-    let audioBuffer = null;
-    let intensity = 1.0;
-
-    if (typeof effect === 'string') {
-      const preset = this._getPresetBuffers(audioContext, effect);
-      hapticBuffer = preset.hapticBuffer;
-      audioBuffer = preset.audioBuffer;
-      if (typeof options.intensity === 'number') {
-        intensity = Math.max(0, Math.min(1, options.intensity));
+      // Avoid queuing autoplay-blocked hover/UI haptics before the first user gesture
+      if (
+        audioContext.state === 'suspended' &&
+        typeof navigator !== 'undefined' &&
+        navigator.userActivation &&
+        !navigator.userActivation.hasBeenActive
+      ) {
+        return false;
       }
-    } else {
-      const durationSec = Math.max(0.005, Math.min(0.25, (effect.durationMs || 20) / 1000));
-      const freq = effect.frequencyHz || 160;
-      intensity = typeof effect.intensity === 'number' ? Math.max(0, Math.min(1, effect.intensity)) : 1.0;
-      hapticBuffer = this._buildBuffer(audioContext, {
-        durationSec,
-        freqStart: freq,
-        freqEnd: freq * 0.85,
-        gain: 0.5,
-        decay: 16,
-      });
-      audioBuffer = this._buildBuffer(audioContext, {
-        durationSec: Math.min(0.02, durationSec),
-        freqStart: 1100,
-        freqEnd: 800,
-        gain: 0.12,
-        decay: 24,
-      });
-    }
 
-    this._playBuffer(audioContext, hapticBuffer, hapticInput, intensity);
-    if (audioBuffer && audioInput) {
-      this._playBuffer(audioContext, audioBuffer, audioInput, intensity);
-    }
+      const opts = options && typeof options === 'object' ? options : {};
+      let intensity = 1.0;
+      if (typeof effect === 'string') {
+        if (typeof opts.intensity === 'number' && Number.isFinite(opts.intensity)) {
+          intensity = Math.max(0, Math.min(1, opts.intensity));
+        }
+      } else if (typeof effect === 'object') {
+        if (typeof effect.intensity === 'number' && Number.isFinite(effect.intensity)) {
+          intensity = Math.max(0, Math.min(1, effect.intensity));
+        }
+      } else {
+        return false;
+      }
+      if (intensity <= 0) return false;
 
-    return true;
+      const requestedAt = performance.now();
+      const { audioInput, hapticInput } = await this.client.attachAudioContext(audioContext);
+      if (!hapticInput || !this.client.isConnected) return false;
+      if (audioContext.state !== 'running') return false;
+      // Drop stale UI transient if resume/attach stalled (prevents delayed burst on unlock)
+      if (performance.now() - requestedAt > 150) return false;
+
+      let hapticBuffer;
+      let audioBuffer = null;
+
+      if (typeof effect === 'string') {
+        const preset = this._getPresetBuffers(audioContext, effect);
+        hapticBuffer = preset.hapticBuffer;
+        audioBuffer = preset.audioBuffer;
+      } else {
+        const rawDurMs = typeof effect.durationMs === 'number' && Number.isFinite(effect.durationMs)
+          ? effect.durationMs
+          : 20;
+        const durationSec = Math.max(0.005, Math.min(0.25, rawDurMs / 1000));
+        const rawFreq = typeof effect.frequencyHz === 'number' && Number.isFinite(effect.frequencyHz)
+          ? effect.frequencyHz
+          : 160;
+        const freq = Math.max(20, Math.min(2000, rawFreq));
+        hapticBuffer = this._buildBuffer(audioContext, {
+          durationSec,
+          freqStart: freq,
+          freqEnd: freq * 0.85,
+          gain: 0.5,
+          decay: 16,
+        });
+        audioBuffer = this._buildBuffer(audioContext, {
+          durationSec: Math.min(0.02, durationSec),
+          freqStart: 1100,
+          freqEnd: 800,
+          gain: 0.12,
+          decay: 24,
+        });
+      }
+
+      this._playBuffer(audioContext, hapticBuffer, hapticInput, intensity);
+      if (audioBuffer && audioInput) {
+        this._playBuffer(audioContext, audioBuffer, audioInput, intensity);
+      }
+
+      return true;
+    } catch {
+      return false;
+    }
   }
 }

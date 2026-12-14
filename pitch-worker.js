@@ -31,49 +31,59 @@ self.onmessage = async (e) => {
       enableJitMpe,
       swiftF0ConfidenceThreshold,
     } = e.data;
-    detectorReadyPromise = import('./pitch-detector.js').then(({ PitchDetector }) => {
-      pitchDetector = new PitchDetector({
-        sampleRate,
-        modelUrl,
-        swiftF0ModelUrl,
-        jitMpeModelUrl,
-        enableBasicPitch,
-        enableHarmonicSalience,
-        enableSwiftF0,
-        enableFcpe,
-        enableRmvpe,
-        enableJitMpe,
-        swiftF0ConfidenceThreshold,
-        onBasicPitchFrame: (frame) => {
-          self.postMessage({ type: 'basic-pitch-frame', frame });
-        },
-        onHarmonicSalienceFrame: (frame) => {
-          self.postMessage({ type: 'harmonic-salience-frame', frame });
-        },
-        onSwiftF0Frame: (frame) => {
-          self.postMessage({ type: 'swift-f0-frame', frame });
-        },
-        onFcpeFrame: (frame) => {
-          self.postMessage({ type: 'fcpe-frame', frame });
-        },
-        onRmvpeFrame: (frame) => {
-          self.postMessage({ type: 'rmvpe-frame', frame });
-        },
-        onJitMpeFrame: (frame) => {
-          self.postMessage({ type: 'jit-mpe-frame', frame });
-        },
+    detectorReadyPromise = import('./pitch-detector.js')
+      .then(({ PitchDetector }) => {
+        pitchDetector = new PitchDetector({
+          sampleRate,
+          modelUrl,
+          swiftF0ModelUrl,
+          jitMpeModelUrl,
+          enableBasicPitch,
+          enableHarmonicSalience,
+          enableSwiftF0,
+          enableFcpe,
+          enableRmvpe,
+          enableJitMpe,
+          swiftF0ConfidenceThreshold,
+          onBasicPitchFrame: (frame) => {
+            self.postMessage({ type: 'basic-pitch-frame', frame });
+          },
+          onHarmonicSalienceFrame: (frame) => {
+            self.postMessage({ type: 'harmonic-salience-frame', frame });
+          },
+          onSwiftF0Frame: (frame) => {
+            self.postMessage({ type: 'swift-f0-frame', frame });
+          },
+          onFcpeFrame: (frame) => {
+            self.postMessage({ type: 'fcpe-frame', frame });
+          },
+          onRmvpeFrame: (frame) => {
+            self.postMessage({ type: 'rmvpe-frame', frame });
+          },
+          onJitMpeFrame: (frame) => {
+            self.postMessage({ type: 'jit-mpe-frame', frame });
+          },
+        });
+      })
+      .catch((err) => {
+        console.error('[pitch-worker] Failed to initialize PitchDetector:', err);
+        detectorReadyPromise = null;
       });
-    });
     await detectorReadyPromise;
     return;
   }
 
   if (action === 'process-audio') {
-    if (pitchDetector) {
-      const { samples, currentTime } = e.data;
-      pitchDetector.processAudio(samples, currentTime);
+    try {
+      if (pitchDetector) {
+        const { samples, currentTime } = e.data;
+        pitchDetector.processAudio(samples, currentTime);
+      }
+    } catch (err) {
+      console.error('[pitch-worker] processAudio error:', err);
+    } finally {
+      self.postMessage({ type: 'audio-ack' });
     }
-    self.postMessage({ type: 'audio-ack' });
     return;
   }
 
@@ -86,19 +96,30 @@ self.onmessage = async (e) => {
 
   if (action === 'set-enabled') {
     if (detectorReadyPromise) {
-      await detectorReadyPromise;
+      try { await detectorReadyPromise; } catch {}
     }
     if (!pitchDetector) return;
     if (typeof e.data.enableBasicPitch === 'boolean') {
       pitchDetector.enableBasicPitch = e.data.enableBasicPitch;
-      if (e.data.enableBasicPitch) pitchDetector.initBasicPitch();
+      if (e.data.enableBasicPitch) {
+        pitchDetector.initBasicPitch();
+      } else {
+        pitchDetector.resetBasicPitch();
+      }
     }
     if (typeof e.data.enableHarmonicSalience === 'boolean') {
       pitchDetector.enableHarmonicSalience = e.data.enableHarmonicSalience;
+      if (!e.data.enableHarmonicSalience) {
+        pitchDetector.resetHarmonicSalience();
+      }
     }
     if (typeof e.data.enableSwiftF0 === 'boolean') {
       pitchDetector.enableSwiftF0 = e.data.enableSwiftF0;
-      if (e.data.enableSwiftF0) pitchDetector.initSwiftF0();
+      if (e.data.enableSwiftF0) {
+        pitchDetector.initSwiftF0();
+      } else {
+        pitchDetector.resetSwiftF0();
+      }
     }
     if (typeof e.data.enableFcpe === 'boolean') {
       pitchDetector.enableFcpe = e.data.enableFcpe;
@@ -121,7 +142,7 @@ self.onmessage = async (e) => {
 
   if (action === 'load-f0-model') {
     if (detectorReadyPromise) {
-      await detectorReadyPromise;
+      try { await detectorReadyPromise; } catch {}
     }
     if (!pitchDetector) return;
     const { mode, modelBytes } = e.data;

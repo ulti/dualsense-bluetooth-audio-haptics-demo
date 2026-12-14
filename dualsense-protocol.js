@@ -166,6 +166,8 @@ function parseTouchPoint(data, offset) {
  * @param {ReturnType<typeof parseCalibrationReport>} [calibration=null]
  */
 export function parseInputReport(data, calibration = null) {
+  if (!data || data.byteLength < 55) return null;
+
   const byte0 = data.getUint8(0);
   const hasHid = (byte0 >> 0) & 0x01;
   const hasMic = (byte0 >> 1) & 0x01;
@@ -265,8 +267,8 @@ export function parseInputReport(data, calibration = null) {
   const pluggedMic = (byte54 >> 1) & 0x01;
   const micMuted = (byte54 >> 2) & 0x01;
   const pluggedUsbData = (byte54 >> 3) & 0x01;
-  const pluggedUsbPower = (byte54 >> 3) & 0x01;
-  const usbPowerOnBt = (byte54 >> 4) & 0x01;
+  const pluggedUsbPower = (byte54 >> 4) & 0x01;
+  const usbPowerOnBt = pluggedUsbPower;
 
   const dpadUp = dpad == 0 || dpad == 1 || dpad == 7;
   const dpadRight = dpad == 1 || dpad == 2 || dpad == 3;
@@ -274,7 +276,7 @@ export function parseInputReport(data, calibration = null) {
   const dpadLeft = dpad == 5 || dpad == 6 || dpad == 7;
 
   let batteryPercent = 0;
-  if (powerState == 2 || powerPercent == 10) {
+  if (powerState == 2 || powerPercent >= 10) {
     batteryPercent = 100;
   } else if (powerState == 0 || powerState == 1) {
     batteryPercent = 10 * powerPercent + 5;
@@ -319,7 +321,7 @@ export function parseInputReport(data, calibration = null) {
   };
 }
 
-function writeStatePayload(report, state, {
+export function writeStatePayload(report, state, {
   volume = 80,
   target = 'speaker',
   rgb = [0, 0, 0],

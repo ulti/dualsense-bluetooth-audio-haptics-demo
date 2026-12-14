@@ -80,8 +80,12 @@ export async function getCachedModelBuffer(modelId) {
   }
 }
 
+/** @type {Map<string, { promise: Promise<ArrayBuffer>, listeners: Set<(info: { loaded: number, total: number, percent: number }) => void> }>} */
+const inFlightDownloads = new Map();
+
 /**
  * Download an optional model (single or multi-part) with live progress and save it to Cache Storage.
+ * Deduplicates concurrent downloads of the same modelId and validates against HTML/truncated responses.
  * @param {string} modelId
  * @param {{ onProgress?: (info: { loaded: number, total: number, percent: number }) => void, signal?: AbortSignal }} [opts]
  * @returns {Promise<ArrayBuffer>}
@@ -91,69 +95,131 @@ export async function downloadAndCacheModel(modelId, opts = {}) {
   if (!info) throw new Error(`Unknown optional model: ${modelId}`);
 
   const { onProgress, signal } = opts;
-  const totalExpected = info.sizeBytes;
-  const chunks = [];
-  let loaded = 0;
 
-  for (const url of info.urls) {
-    const res = await fetch(url, { signal });
-    if (!res.ok) {
-      throw new Error(`Failed to fetch ${url} (HTTP ${res.status})`);
+  const existing = inFlightDownloads.get(modelId);
+  if (existing) {
+    if (onProgress) existing.listeners.add(onProgress);
+    try {
+      return await existing.promise;
+    } finally {
+      if (onProgress) existing.listeners.delete(onProgress);
     }
-    if (res.body && typeof res.body.getReader === 'function') {
-      const reader = res.body.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          chunks.push(value);
-          loaded += value.byteLength;
-          if (onProgress) {
-            onProgress({
-              loaded,
-              total: Math.max(totalExpected, loaded),
-              percent: Math.min(100, (loaded / Math.max(totalExpected, loaded)) * 100),
-            });
-          }
-        }
+  }
+
+  const listeners = new Set();
+  if (onProgress) listeners.add(onProgress);
+  const emitProgress = (payload) => {
+    for (const cb of listeners) {
+      try { cb(payload); } catch {}
+    }
+  };
+
+  const downloadPromise = (async () => {
+    const totalExpected = info.sizeBytes;
+    const chunks = [];
+    let loaded = 0;
+
+    for (const url of info.urls) {
+      const res = await fetch(url, { signal });
+      if (!res.ok) {
+        throw new Error(`Failed to fetch ${url} (HTTP ${res.status})`);
       }
-    } else {
-      const buf = new Uint8Array(await res.arrayBuffer());
-      chunks.push(buf);
-      loaded += buf.byteLength;
-      if (onProgress) {
-        onProgress({
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/html') || contentType.includes('text/plain') || contentType.includes('application/json')) {
+        throw new Error(`Unexpected response content-type "${contentType}" for ${url}`);
+      }
+      const declaredLenHeader = res.headers.get('content-length');
+      const declaredLen = declaredLenHeader ? Number(declaredLenHeader) : NaN;
+      let partLoaded = 0;
+
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        let completed = false;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              completed = true;
+              break;
+            }
+            if (value && value.byteLength > 0) {
+              chunks.push(value);
+              partLoaded += value.byteLength;
+              loaded += value.byteLength;
+              emitProgress({
+                loaded,
+                total: Math.max(totalExpected, loaded),
+                percent: Math.min(100, (loaded / Math.max(totalExpected, loaded)) * 100),
+              });
+            }
+          }
+        } finally {
+          if (!completed) {
+            try { await reader.cancel(); } catch {}
+          }
+          try { reader.releaseLock(); } catch {}
+        }
+      } else {
+        const buf = new Uint8Array(await res.arrayBuffer());
+        chunks.push(buf);
+        partLoaded = buf.byteLength;
+        loaded += buf.byteLength;
+        emitProgress({
           loaded,
           total: Math.max(totalExpected, loaded),
           percent: Math.min(100, (loaded / Math.max(totalExpected, loaded)) * 100),
         });
       }
+
+      if (partLoaded <= 0 || (Number.isFinite(declaredLen) && declaredLen > 0 && partLoaded < declaredLen)) {
+        throw new Error(`Truncated model payload for ${url} (${partLoaded} bytes)`);
+      }
     }
-  }
 
-  const combined = new Uint8Array(loaded);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  if (hasCacheStorage()) {
-    try {
-      const cache = await caches.open(CACHE_NAME);
-      const response = new Response(combined.buffer, {
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': String(combined.byteLength),
-        },
-      });
-      await cache.put(info.cacheKey, response);
-    } catch (err) {
-      console.warn(`[ModelCache] Failed to cache ${modelId} in Cache Storage:`, err);
+    if (signal?.aborted) {
+      throw new DOMException('Model download aborted', 'AbortError');
     }
-  }
+    if (loaded <= 0 || (totalExpected > 0 && loaded < Math.floor(totalExpected * 0.9))) {
+      throw new Error(`Incomplete model download for ${modelId} (${loaded} / ${totalExpected} bytes)`);
+    }
 
-  return combined.buffer;
+    const combined = new Uint8Array(loaded);
+    let offset = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      combined.set(chunks[i], offset);
+      offset += chunks[i].byteLength;
+    }
+    // Release chunk references before Cache Storage write to halve peak RAM (~86 MB for RMVPE)
+    chunks.length = 0;
+
+    if (signal?.aborted) {
+      throw new DOMException('Model download aborted', 'AbortError');
+    }
+
+    if (hasCacheStorage()) {
+      try {
+        const cache = await caches.open(CACHE_NAME);
+        const response = new Response(combined.buffer, {
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(combined.byteLength),
+          },
+        });
+        await cache.put(info.cacheKey, response);
+      } catch (err) {
+        console.warn(`[ModelCache] Failed to cache ${modelId} in Cache Storage:`, err);
+      }
+    }
+
+    return combined.buffer;
+  })();
+
+  inFlightDownloads.set(modelId, { promise: downloadPromise, listeners });
+  try {
+    return await downloadPromise;
+  } finally {
+    inFlightDownloads.delete(modelId);
+  }
 }
 
 /**

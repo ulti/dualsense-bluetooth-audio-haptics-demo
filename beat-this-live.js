@@ -218,8 +218,9 @@ export class BeatThisLiveZero {
     this.hasPrevSample = false;
     this.filteredScratch = new Float32Array(1024);
 
-    // 22,050 Hz STFT ring buffer (causal 1024-sample window, 441-sample hop)
+    // 22,050 Hz STFT circular ring buffer (causal 1024-sample window, 441-sample hop)
     this.pcmWindow = new Float32Array(N_FFT);
+    this.pcmWritePos = 0;
     this.pcmFilled = 0;
     this.samplesSinceHop = 0;
 
@@ -235,6 +236,7 @@ export class BeatThisLiveZero {
 
     // Streaming ONNX state & frame queue
     this.state = null;
+    this._inFlightState = null;
     this.frameIdx = 0;
     this.frameQueue = [];
     this.maxQueueFrames = 16;
@@ -273,7 +275,11 @@ export class BeatThisLiveZero {
   }
 
   _resetModelState() {
-    this._disposeState(this.state);
+    // Do not dispose state tensors currently being read by an in-flight session.run();
+    // _drainQueue() will dispose them once session.run() settles.
+    if (this.state && this.state !== this._inFlightState) {
+      this._disposeState(this.state);
+    }
     this.state = null;
     this.frameIdx = 0;
     this.winB = [];
@@ -301,6 +307,7 @@ export class BeatThisLiveZero {
     this.prevFilteredSample = 0;
     this.hasPrevSample = false;
     this.pcmWindow.fill(0);
+    this.pcmWritePos = 0;
     this.pcmFilled = 0;
     this.samplesSinceHop = 0;
     this.frameQueue = [];
@@ -340,9 +347,9 @@ export class BeatThisLiveZero {
       const s1 = filtered[idx + 1];
       const sample22k = s0 + (s1 - s0) * frac;
 
-      // Shift causal 1024-sample window
-      this.pcmWindow.copyWithin(0, 1);
-      this.pcmWindow[N_FFT - 1] = sample22k;
+      // O(1) circular push into causal 1024-sample window
+      this.pcmWindow[this.pcmWritePos] = sample22k;
+      this.pcmWritePos = (this.pcmWritePos + 1) & (N_FFT - 1);
       if (this.pcmFilled < N_FFT) this.pcmFilled++;
       this.samplesSinceHop++;
 
@@ -365,8 +372,10 @@ export class BeatThisLiveZero {
     const im = this.im;
     const win = this.pcmWindow;
     const hann = this.hann;
+    const startPos = this.pcmWritePos;
+    const mask = N_FFT - 1;
     for (let i = 0; i < N_FFT; i++) {
-      re[i] = win[i] * hann[i];
+      re[i] = win[(startPos + i) & mask] * hann[i];
       im[i] = 0;
     }
     fftInPlace(re, im);
@@ -407,44 +416,63 @@ export class BeatThisLiveZero {
       while (this.frameQueue.length > 0 && this.ready) {
         const epochAtStart = this.epoch;
         const item = this.frameQueue.shift();
-        if (!item || !this.state) break;
+        const inFlightState = this.state;
+        if (!item || !inFlightState) break;
 
-        const frameTensor = new this.ort.Tensor('float32', item.melFrame, [1, 1, N_MELS]);
-        const idxTensor = new this.ort.Tensor('int64', BigInt64Array.from([BigInt(this.frameIdx)]), [1]);
-        const feeds = {
-          ...this.state,
-          frame: frameTensor,
-          frame_idx: idxTensor,
-        };
+        let frameTensor = null;
+        let idxTensor = null;
+        let outMap = null;
+        let stateConsumed = false;
+        this._inFlightState = inFlightState;
+        try {
+          frameTensor = new this.ort.Tensor('float32', item.melFrame, [1, 1, N_MELS]);
+          idxTensor = new this.ort.Tensor('int64', BigInt64Array.from([BigInt(this.frameIdx)]), [1]);
+          const feeds = {
+            ...inFlightState,
+            frame: frameTensor,
+            frame_idx: idxTensor,
+          };
 
-        const outMap = await this.session.run(feeds);
+          outMap = await this.session.run(feeds);
 
-        try { frameTensor.dispose?.(); } catch (_) {}
-        try { idxTensor.dispose?.(); } catch (_) {}
+          // If reset() happened mid-inference, discard stale outputs and dispose detached in-flight state
+          if (epochAtStart !== this.epoch || this.state !== inFlightState) {
+            this._disposeState(outMap);
+            outMap = null;
+            continue;
+          }
 
-        // If reset() happened mid-inference, discard stale outputs cleanly
-        if (epochAtStart !== this.epoch) {
-          this._disposeState(outMap);
-          continue;
+          const beatTensor = outMap.beat;
+          const dbTensor = outMap.downbeat;
+          const beatLogit = beatTensor.data[0];
+          const downbeatLogit = dbTensor.data[0];
+          try { beatTensor.dispose?.(); } catch (_) {}
+          try { dbTensor.dispose?.(); } catch (_) {}
+
+          const nextState = {};
+          for (const spec of STATE_SPECS) {
+            nextState[spec.inName] = outMap[spec.outName];
+          }
+          this.state = nextState;
+          stateConsumed = true;
+          outMap = null;
+          this._disposeState(inFlightState);
+
+          this._processSclm(beatLogit, downbeatLogit, this.frameIdx, item.frameEndTime);
+          this.frameIdx++;
+        } finally {
+          if (this._inFlightState === inFlightState) {
+            this._inFlightState = null;
+          }
+          try { frameTensor?.dispose?.(); } catch (_) {}
+          try { idxTensor?.dispose?.(); } catch (_) {}
+          if (outMap) {
+            this._disposeState(outMap);
+          }
+          if (!stateConsumed && this.state !== inFlightState) {
+            this._disposeState(inFlightState);
+          }
         }
-
-        const beatTensor = outMap.beat;
-        const dbTensor = outMap.downbeat;
-        const beatLogit = beatTensor.data[0];
-        const downbeatLogit = dbTensor.data[0];
-        try { beatTensor.dispose?.(); } catch (_) {}
-        try { dbTensor.dispose?.(); } catch (_) {}
-
-        const prevState = this.state;
-        const nextState = {};
-        for (const spec of STATE_SPECS) {
-          nextState[spec.inName] = outMap[spec.outName];
-        }
-        this.state = nextState;
-        this._disposeState(prevState);
-
-        this._processSclm(beatLogit, downbeatLogit, this.frameIdx, item.frameEndTime);
-        this.frameIdx++;
       }
     } catch (err) {
       console.warn('[BeatThisLiveZero] Inference error:', err);

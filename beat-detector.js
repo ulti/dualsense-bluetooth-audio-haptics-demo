@@ -72,6 +72,7 @@ export class BeatDetector {
     }
 
     this.ringBuffer = new Float32Array(this.fftSize);
+    this.ringWritePos = 0;
     this.samplesSinceHop = 0;
     this.re = new Float32Array(this.fftSize);
     this.im = new Float32Array(this.fftSize);
@@ -142,25 +143,30 @@ export class BeatDetector {
     if (this.ort) return this.ort;
     if (this._ortInitPromise) return this._ortInitPromise;
     this._ortInitPromise = (async () => {
-      const ort = await import('onnxruntime-web/wasm');
-      ort.env.wasm.numThreads = 1;
+      try {
+        const ort = await import('onnxruntime-web/wasm');
+        ort.env.wasm.numThreads = 1;
 
-      if (typeof self !== 'undefined' && self.location) {
-        const wasmCandidates = ['../ort/', './ort/', '/ort/', './node_modules/onnxruntime-web/dist/'];
-        for (const base of wasmCandidates) {
-          try {
-            const absBase = new URL(base, self.location.href).href;
-            const probe = await fetch(`${absBase}ort-wasm-simd-threaded.wasm`, { method: 'HEAD' });
-            const contentType = probe.headers.get('content-type') || '';
-            if (probe.ok && !contentType.includes('text/html')) {
-              ort.env.wasm.wasmPaths = absBase;
-              break;
-            }
-          } catch (_) {}
+        if (typeof self !== 'undefined' && self.location) {
+          const wasmCandidates = ['../ort/', './ort/', '/ort/', './node_modules/onnxruntime-web/dist/'];
+          for (const base of wasmCandidates) {
+            try {
+              const absBase = new URL(base, self.location.href).href;
+              const probe = await fetch(`${absBase}ort-wasm-simd-threaded.wasm`, { method: 'HEAD' });
+              const contentType = probe.headers.get('content-type') || '';
+              if (probe.ok && !contentType.includes('text/html')) {
+                ort.env.wasm.wasmPaths = absBase;
+                break;
+              }
+            } catch (_) {}
+          }
         }
+        this.ort = ort;
+        return ort;
+      } catch (err) {
+        this._ortInitPromise = null;
+        throw err;
       }
-      this.ort = ort;
-      return ort;
     })();
     return this._ortInitPromise;
   }
@@ -202,7 +208,9 @@ export class BeatDetector {
         if (!modelBytes) {
           this.liveZeroMissing = true;
           this._liveZeroInitPromise = null;
-          this._emitStatus('model-missing', 'Place beat_this_live_zero.onnx in public/model/');
+          if (this.mode === 'live-zero') {
+            this._emitStatus('model-missing', 'Place beat_this_live_zero.onnx in public/model/');
+          }
           return;
         }
 
@@ -225,7 +233,9 @@ export class BeatDetector {
         }
       } catch (err) {
         this._liveZeroInitPromise = null;
-        this._emitStatus('error', err.message || String(err));
+        if (this.mode === 'live-zero') {
+          this._emitStatus('error', err.message || String(err));
+        }
       }
     })();
     return this._liveZeroInitPromise;
@@ -233,6 +243,7 @@ export class BeatDetector {
 
   reset() {
     this.ringBuffer.fill(0);
+    this.ringWritePos = 0;
     this.samplesSinceHop = 0;
     this.prevMag.fill(0);
     this.hasPrevMag = false;
@@ -274,9 +285,10 @@ export class BeatDetector {
       return;
     }
 
+    const mask = this.fftSize - 1;
     for (let i = 0; i < n; i++) {
-      this.ringBuffer.copyWithin(0, 1);
-      this.ringBuffer[this.fftSize - 1] = samples[i];
+      this.ringBuffer[this.ringWritePos] = samples[i];
+      this.ringWritePos = (this.ringWritePos + 1) & mask;
       this.samplesSinceHop++;
 
       if (this.samplesSinceHop >= this.hopSize) {
@@ -290,8 +302,10 @@ export class BeatDetector {
 
   _processHop(hopTime) {
     const N = this.fftSize;
+    const mask = N - 1;
+    const startPos = this.ringWritePos;
     for (let i = 0; i < N; i++) {
-      this.re[i] = this.ringBuffer[i] * this.hann[i];
+      this.re[i] = this.ringBuffer[(startPos + i) & mask] * this.hann[i];
       this.im[i] = 0;
     }
     fftInPlace(this.re, this.im);

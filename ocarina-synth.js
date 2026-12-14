@@ -830,6 +830,18 @@ export class OcarinaSynth {
     this._queuedTriggerButtonId = null;
     this._pendingSongTimer = null;
     this._activeSong = null;
+    this._songToken = 0;
+    this._songStarting = false;
+  }
+
+  _holdParam(param, now, minVal = null) {
+    if (typeof param.cancelAndHoldAtTime === 'function') {
+      param.cancelAndHoldAtTime(now);
+    } else {
+      const cur = minVal !== null ? Math.max(minVal, param.value) : param.value;
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(cur, now);
+    }
   }
 
   _getNoiseBuffer(audioContext) {
@@ -875,6 +887,7 @@ export class OcarinaSynth {
       try { bp.disconnect(); } catch (e) {}
       try { gain.disconnect(); } catch (e) {}
     };
+    return src;
   }
 
   async _startVoice(midi) {
@@ -1001,35 +1014,29 @@ export class OcarinaSynth {
     const freq = midiToFreq(midi);
     const glide = 0.022;
 
-    v.osc1.frequency.cancelScheduledValues(now);
-    v.osc1.frequency.setValueAtTime(v.osc1.frequency.value, now);
+    this._holdParam(v.osc1.frequency, now, 1);
     v.osc1.frequency.exponentialRampToValueAtTime(freq, now + glide);
 
-    v.osc2.frequency.cancelScheduledValues(now);
-    v.osc2.frequency.setValueAtTime(v.osc2.frequency.value, now);
+    this._holdParam(v.osc2.frequency, now, 1);
     v.osc2.frequency.exponentialRampToValueAtTime(freq * 2, now + glide);
 
-    v.osc3.frequency.cancelScheduledValues(now);
-    v.osc3.frequency.setValueAtTime(v.osc3.frequency.value, now);
+    this._holdParam(v.osc3.frequency, now, 1);
     v.osc3.frequency.exponentialRampToValueAtTime(freq * 3, now + glide);
 
-    v.bodyFilter.frequency.cancelScheduledValues(now);
-    v.bodyFilter.frequency.setValueAtTime(v.bodyFilter.frequency.value, now);
+    this._holdParam(v.bodyFilter.frequency, now, 1);
     v.bodyFilter.frequency.exponentialRampToValueAtTime(Math.min(7500, freq * 3.8), now + glide);
 
-    v.breathBp.frequency.cancelScheduledValues(now);
-    v.breathBp.frequency.setValueAtTime(v.breathBp.frequency.value, now);
+    this._holdParam(v.breathBp.frequency, now, 1);
     v.breathBp.frequency.exponentialRampToValueAtTime(freq, now + glide);
 
     // Brief dip + re-tongue chiff for clean note articulation.
-    v.masterGain.gain.cancelScheduledValues(now);
-    v.masterGain.gain.setValueAtTime(Math.max(0.0001, v.masterGain.gain.value), now);
+    this._holdParam(v.masterGain.gain, now, 0.0001);
     v.masterGain.gain.linearRampToValueAtTime(0.24, now + 0.01);
     v.masterGain.gain.linearRampToValueAtTime(0.36, now + 0.032);
 
-    // Reset delayed vibrato slightly on each new note.
-    v.vibGain.gain.cancelScheduledValues(now);
-    v.vibGain.gain.setValueAtTime(0, now);
+    // Reset delayed vibrato smoothly on each new note without a hard step click.
+    this._holdParam(v.vibGain.gain, now);
+    v.vibGain.gain.linearRampToValueAtTime(0, now + 0.01);
     v.vibGain.gain.setValueAtTime(0, now + 0.12);
     v.vibGain.gain.linearRampToValueAtTime(14, now + 0.42);
 
@@ -1049,8 +1056,7 @@ export class OcarinaSynth {
     const now = audioContext.currentTime;
     const rel = Math.max(0.02, releaseSec);
     try {
-      v.masterGain.gain.cancelScheduledValues(now);
-      v.masterGain.gain.setValueAtTime(Math.max(0.0001, v.masterGain.gain.value), now);
+      this._holdParam(v.masterGain.gain, now, 0.0001);
       v.masterGain.gain.exponentialRampToValueAtTime(0.0001, now + rel);
     } catch (e) {}
 
@@ -1229,7 +1235,8 @@ export class OcarinaSynth {
     g2.connect(bodyFilter);
     g3.connect(bodyFilter);
 
-    this._triggerChiff(audioContext, dest, freq, startTime, 0.55);
+    const chiffSrc = this._triggerChiff(audioContext, dest, freq, startTime, 0.55);
+    if (chiffSrc) sources.push(chiffSrc);
 
     const stopAt = endTime + 0.06;
     osc1.start(startTime);
@@ -1243,36 +1250,67 @@ export class OcarinaSynth {
     sources.push(osc1, osc2, osc3, vibOsc);
   }
 
-  async _playZeldasLullaby() {
-    const audioContext = this.getAudioContext();
-    if (!audioContext) return;
-    if (audioContext.state === 'suspended') {
-      try {
-        await audioContext.resume();
-      } catch (e) {
-        return;
+  async _beginSong(title) {
+    this.stopSong();
+    const token = ++this._songToken;
+    this._songStarting = true;
+    try {
+      const audioContext = this.getAudioContext();
+      if (!audioContext || audioContext.state === 'closed') return null;
+      if (audioContext.state === 'suspended') {
+        try {
+          await audioContext.resume();
+        } catch (e) {
+          return null;
+        }
+      }
+      if (token !== this._songToken || audioContext.state === 'closed') return null;
+
+      const outputNode = this.getOutputNode
+        ? await this.getOutputNode()
+        : audioContext.destination;
+      if (!outputNode || token !== this._songToken || audioContext.state === 'closed') return null;
+
+      this._stopVoice(0.08);
+      this._heldNotes = [];
+
+      if (typeof this.onSongTriggered === 'function') {
+        this.onSongTriggered(title);
+      }
+
+      const songGain = audioContext.createGain();
+      songGain.gain.value = 1.0;
+      songGain.connect(outputNode);
+
+      const sources = [];
+      const now = audioContext.currentTime + 0.03;
+      return { audioContext, songGain, sources, now };
+    } finally {
+      if (token === this._songToken) {
+        this._songStarting = false;
       }
     }
+  }
 
-    const outputNode = this.getOutputNode
-      ? await this.getOutputNode()
-      : audioContext.destination;
-    if (!outputNode) return;
+  _finalizeSong(audioContext, songGain, sources, totalSec, padSec = 0.6) {
+    const song = {
+      audioContext,
+      songGain,
+      sources,
+      cleanupTimer: setTimeout(() => {
+        if (this._activeSong === song) {
+          this._activeSong = null;
+        }
+        try { songGain.disconnect(); } catch (e) {}
+      }, Math.ceil((totalSec + padSec) * 1000)),
+    };
+    this._activeSong = song;
+  }
 
-    this.stopSong();
-    this._stopVoice(0.08);
-    this._heldNotes = [];
-
-    if (typeof this.onSongTriggered === 'function') {
-      this.onSongTriggered("Zelda's Lullaby");
-    }
-
-    const songGain = audioContext.createGain();
-    songGain.gain.value = 1.0;
-    songGain.connect(outputNode);
-
-    const sources = [];
-    const now = audioContext.currentTime + 0.03;
+  async _playZeldasLullaby() {
+    const ctx = await this._beginSong("Zelda's Lullaby");
+    if (!ctx) return;
+    const { audioContext, songGain, sources, now } = ctx;
 
     // Iconic OoT song-confirmed crystalline chime arpeggio.
     const chimeNotes = [74, 78, 81, 86, 90, 93, 98];
@@ -1322,50 +1360,13 @@ export class OcarinaSynth {
     }
 
     const totalSec = 0.72 + 22.0 * beatSec;
-    const song = {
-      audioContext,
-      songGain,
-      sources,
-      cleanupTimer: setTimeout(() => {
-        if (this._activeSong === song) {
-          this._activeSong = null;
-        }
-        try { songGain.disconnect(); } catch (e) {}
-      }, Math.ceil((totalSec + 0.6) * 1000)),
-    };
-    this._activeSong = song;
+    this._finalizeSong(audioContext, songGain, sources, totalSec, 0.6);
   }
 
   async _playSariasSong() {
-    const audioContext = this.getAudioContext();
-    if (!audioContext) return;
-    if (audioContext.state === 'suspended') {
-      try {
-        await audioContext.resume();
-      } catch (e) {
-        return;
-      }
-    }
-
-    const outputNode = this.getOutputNode
-      ? await this.getOutputNode()
-      : audioContext.destination;
-    if (!outputNode) return;
-
-    this.stopSong();
-    this._stopVoice(0.08);
-    this._heldNotes = [];
-
-    if (typeof this.onSongTriggered === 'function') {
-      this.onSongTriggered("Saria's Song");
-    }
-
-    const songGain = audioContext.createGain();
-    songGain.gain.value = 1.0;
-    songGain.connect(outputNode);
-
-    const sources = [];
-    const now = audioContext.currentTime + 0.03;
+    const ctx = await this._beginSong("Saria's Song");
+    if (!ctx) return;
+    const { audioContext, songGain, sources, now } = ctx;
 
     // Iconic OoT song-confirmed crystalline chime arpeggio.
     const chimeNotes = [72, 76, 79, 84, 88, 91, 96];
@@ -1419,50 +1420,13 @@ export class OcarinaSynth {
     }
 
     const totalSec = 0.70 + 13.0 * beatSec;
-    const song = {
-      audioContext,
-      songGain,
-      sources,
-      cleanupTimer: setTimeout(() => {
-        if (this._activeSong === song) {
-          this._activeSong = null;
-        }
-        try { songGain.disconnect(); } catch (e) {}
-      }, Math.ceil((totalSec + 0.6) * 1000)),
-    };
-    this._activeSong = song;
+    this._finalizeSong(audioContext, songGain, sources, totalSec, 0.6);
   }
 
   async _playEponasSong() {
-    const audioContext = this.getAudioContext();
-    if (!audioContext) return;
-    if (audioContext.state === 'suspended') {
-      try {
-        await audioContext.resume();
-      } catch (e) {
-        return;
-      }
-    }
-
-    const outputNode = this.getOutputNode
-      ? await this.getOutputNode()
-      : audioContext.destination;
-    if (!outputNode) return;
-
-    this.stopSong();
-    this._stopVoice(0.08);
-    this._heldNotes = [];
-
-    if (typeof this.onSongTriggered === 'function') {
-      this.onSongTriggered("Epona's Song");
-    }
-
-    const songGain = audioContext.createGain();
-    songGain.gain.value = 1.0;
-    songGain.connect(outputNode);
-
-    const sources = [];
-    const now = audioContext.currentTime + 0.03;
+    const ctx = await this._beginSong("Epona's Song");
+    if (!ctx) return;
+    const { audioContext, songGain, sources, now } = ctx;
 
     // Iconic OoT song-confirmed crystalline chime arpeggio.
     const chimeNotes = [74, 78, 81, 86, 90, 93, 98];
@@ -1514,50 +1478,13 @@ export class OcarinaSynth {
     }
 
     const totalSec = 0.72 + 12.8 * beatSec;
-    const song = {
-      audioContext,
-      songGain,
-      sources,
-      cleanupTimer: setTimeout(() => {
-        if (this._activeSong === song) {
-          this._activeSong = null;
-        }
-        try { songGain.disconnect(); } catch (e) {}
-      }, Math.ceil((totalSec + 0.6) * 1000)),
-    };
-    this._activeSong = song;
+    this._finalizeSong(audioContext, songGain, sources, totalSec, 0.6);
   }
 
   async _playSongOfTime() {
-    const audioContext = this.getAudioContext();
-    if (!audioContext) return;
-    if (audioContext.state === 'suspended') {
-      try {
-        await audioContext.resume();
-      } catch (e) {
-        return;
-      }
-    }
-
-    const outputNode = this.getOutputNode
-      ? await this.getOutputNode()
-      : audioContext.destination;
-    if (!outputNode) return;
-
-    this.stopSong();
-    this._stopVoice(0.08);
-    this._heldNotes = [];
-
-    if (typeof this.onSongTriggered === 'function') {
-      this.onSongTriggered('Song of Time');
-    }
-
-    const songGain = audioContext.createGain();
-    songGain.gain.value = 1.0;
-    songGain.connect(outputNode);
-
-    const sources = [];
-    const now = audioContext.currentTime + 0.03;
+    const ctx = await this._beginSong('Song of Time');
+    if (!ctx) return;
+    const { audioContext, songGain, sources, now } = ctx;
 
     // Iconic OoT song-confirmed crystalline chime arpeggio.
     const chimeNotes = [74, 77, 81, 86, 89, 93, 98];
@@ -1611,50 +1538,13 @@ export class OcarinaSynth {
     }
 
     const totalSec = 0.72 + 19.5 * beatSec;
-    const song = {
-      audioContext,
-      songGain,
-      sources,
-      cleanupTimer: setTimeout(() => {
-        if (this._activeSong === song) {
-          this._activeSong = null;
-        }
-        try { songGain.disconnect(); } catch (e) {}
-      }, Math.ceil((totalSec + 0.6) * 1000)),
-    };
-    this._activeSong = song;
+    this._finalizeSong(audioContext, songGain, sources, totalSec, 0.6);
   }
 
   async _playSongOfStorms() {
-    const audioContext = this.getAudioContext();
-    if (!audioContext) return;
-    if (audioContext.state === 'suspended') {
-      try {
-        await audioContext.resume();
-      } catch (e) {
-        return;
-      }
-    }
-
-    const outputNode = this.getOutputNode
-      ? await this.getOutputNode()
-      : audioContext.destination;
-    if (!outputNode) return;
-
-    this.stopSong();
-    this._stopVoice(0.08);
-    this._heldNotes = [];
-
-    if (typeof this.onSongTriggered === 'function') {
-      this.onSongTriggered('Song of Storms');
-    }
-
-    const songGain = audioContext.createGain();
-    songGain.gain.value = 1.0;
-    songGain.connect(outputNode);
-
-    const sources = [];
-    const now = audioContext.currentTime + 0.03;
+    const ctx = await this._beginSong('Song of Storms');
+    if (!ctx) return;
+    const { audioContext, songGain, sources, now } = ctx;
 
     // Iconic OoT song-confirmed crystalline chime arpeggio.
     const chimeNotes = [74, 77, 81, 86, 89, 93, 98];
@@ -1688,50 +1578,13 @@ export class OcarinaSynth {
     }
 
     const totalSec = 0.72 + 13.5 * beatSec;
-    const song = {
-      audioContext,
-      songGain,
-      sources,
-      cleanupTimer: setTimeout(() => {
-        if (this._activeSong === song) {
-          this._activeSong = null;
-        }
-        try { songGain.disconnect(); } catch (e) {}
-      }, Math.ceil((totalSec + 0.6) * 1000)),
-    };
-    this._activeSong = song;
+    this._finalizeSong(audioContext, songGain, sources, totalSec, 0.6);
   }
 
   async _playMinuetOfForest() {
-    const audioContext = this.getAudioContext();
-    if (!audioContext) return;
-    if (audioContext.state === 'suspended') {
-      try {
-        await audioContext.resume();
-      } catch (e) {
-        return;
-      }
-    }
-
-    const outputNode = this.getOutputNode
-      ? await this.getOutputNode()
-      : audioContext.destination;
-    if (!outputNode) return;
-
-    this.stopSong();
-    this._stopVoice(0.08);
-    this._heldNotes = [];
-
-    if (typeof this.onSongTriggered === 'function') {
-      this.onSongTriggered('Minuet of Forest');
-    }
-
-    const songGain = audioContext.createGain();
-    songGain.gain.value = 1.0;
-    songGain.connect(outputNode);
-
-    const sources = [];
-    const now = audioContext.currentTime + 0.03;
+    const ctx = await this._beginSong('Minuet of Forest');
+    if (!ctx) return;
+    const { audioContext, songGain, sources, now } = ctx;
 
     // Iconic OoT song-confirmed crystalline chime arpeggio.
     const chimeNotes = [74, 78, 81, 86, 90, 93, 98];
@@ -1785,50 +1638,13 @@ export class OcarinaSynth {
     }
 
     const totalSec = 0.72 + 23.5 * beatSec;
-    const song = {
-      audioContext,
-      songGain,
-      sources,
-      cleanupTimer: setTimeout(() => {
-        if (this._activeSong === song) {
-          this._activeSong = null;
-        }
-        try { songGain.disconnect(); } catch (e) {}
-      }, Math.ceil((totalSec + 0.6) * 1000)),
-    };
-    this._activeSong = song;
+    this._finalizeSong(audioContext, songGain, sources, totalSec, 0.6);
   }
 
   async _playSunsSong() {
-    const audioContext = this.getAudioContext();
-    if (!audioContext) return;
-    if (audioContext.state === 'suspended') {
-      try {
-        await audioContext.resume();
-      } catch (e) {
-        return;
-      }
-    }
-
-    const outputNode = this.getOutputNode
-      ? await this.getOutputNode()
-      : audioContext.destination;
-    if (!outputNode) return;
-
-    this.stopSong();
-    this._stopVoice(0.08);
-    this._heldNotes = [];
-
-    if (typeof this.onSongTriggered === 'function') {
-      this.onSongTriggered("Sun's Song");
-    }
-
-    const songGain = audioContext.createGain();
-    songGain.gain.value = 1.0;
-    songGain.connect(outputNode);
-
-    const sources = [];
-    const now = audioContext.currentTime + 0.03;
+    const ctx = await this._beginSong("Sun's Song");
+    if (!ctx) return;
+    const { audioContext, songGain, sources, now } = ctx;
 
     // Iconic OoT song-confirmed crystalline chime arpeggio.
     const chimeNotes = [74, 77, 81, 86, 89, 93, 98];
@@ -1874,18 +1690,7 @@ export class OcarinaSynth {
     }
 
     const totalSec = 0.72 + 9.2 * beatSec;
-    const song = {
-      audioContext,
-      songGain,
-      sources,
-      cleanupTimer: setTimeout(() => {
-        if (this._activeSong === song) {
-          this._activeSong = null;
-        }
-        try { songGain.disconnect(); } catch (e) {}
-      }, Math.ceil((totalSec + 0.6) * 1000)),
-    };
-    this._activeSong = song;
+    this._finalizeSong(audioContext, songGain, sources, totalSec, 0.6);
   }
 
   _scheduleGlockNote(audioContext, dest, midi, startTime, durationSec, gainLevel, sources) {
@@ -1959,35 +1764,9 @@ export class OcarinaSynth {
   }
 
   async _playPreludeOfLight() {
-    const audioContext = this.getAudioContext();
-    if (!audioContext) return;
-    if (audioContext.state === 'suspended') {
-      try {
-        await audioContext.resume();
-      } catch (e) {
-        return;
-      }
-    }
-
-    const outputNode = this.getOutputNode
-      ? await this.getOutputNode()
-      : audioContext.destination;
-    if (!outputNode) return;
-
-    this.stopSong();
-    this._stopVoice(0.08);
-    this._heldNotes = [];
-
-    if (typeof this.onSongTriggered === 'function') {
-      this.onSongTriggered('Prelude of Light');
-    }
-
-    const songGain = audioContext.createGain();
-    songGain.gain.value = 1.0;
-    songGain.connect(outputNode);
-
-    const sources = [];
-    const now = audioContext.currentTime + 0.03;
+    const ctx = await this._beginSong('Prelude of Light');
+    if (!ctx) return;
+    const { audioContext, songGain, sources, now } = ctx;
 
     // Iconic OoT song-confirmed crystalline chime arpeggio.
     const chimeNotes = [74, 78, 81, 86, 90, 93, 98];
@@ -2075,18 +1854,7 @@ export class OcarinaSynth {
     });
 
     const totalSec = 0.72 + 34.5 * beatSec;
-    const song = {
-      audioContext,
-      songGain,
-      sources,
-      cleanupTimer: setTimeout(() => {
-        if (this._activeSong === song) {
-          this._activeSong = null;
-        }
-        try { songGain.disconnect(); } catch (e) {}
-      }, Math.ceil((totalSec + 0.6) * 1000)),
-    };
-    this._activeSong = song;
+    this._finalizeSong(audioContext, songGain, sources, totalSec, 0.6);
   }
 
   _scheduleSnareHit(audioContext, dest, startTime, accent, sources) {
@@ -2153,35 +1921,9 @@ export class OcarinaSynth {
   }
 
   async _playBoleroOfFire() {
-    const audioContext = this.getAudioContext();
-    if (!audioContext) return;
-    if (audioContext.state === 'suspended') {
-      try {
-        await audioContext.resume();
-      } catch (e) {
-        return;
-      }
-    }
-
-    const outputNode = this.getOutputNode
-      ? await this.getOutputNode()
-      : audioContext.destination;
-    if (!outputNode) return;
-
-    this.stopSong();
-    this._stopVoice(0.08);
-    this._heldNotes = [];
-
-    if (typeof this.onSongTriggered === 'function') {
-      this.onSongTriggered('Bolero of Fire');
-    }
-
-    const songGain = audioContext.createGain();
-    songGain.gain.value = 1.0;
-    songGain.connect(outputNode);
-
-    const sources = [];
-    const now = audioContext.currentTime + 0.03;
+    const ctx = await this._beginSong('Bolero of Fire');
+    if (!ctx) return;
+    const { audioContext, songGain, sources, now } = ctx;
 
     // Iconic OoT song-confirmed crystalline chime arpeggio.
     const chimeNotes = [74, 77, 81, 86, 89, 93, 98];
@@ -2346,18 +2088,7 @@ export class OcarinaSynth {
     });
 
     const totalSec = (bar11Start - now) + 4.8 * beatSec;
-    const song = {
-      audioContext,
-      songGain,
-      sources,
-      cleanupTimer: setTimeout(() => {
-        if (this._activeSong === song) {
-          this._activeSong = null;
-        }
-        try { songGain.disconnect(); } catch (e) {}
-      }, Math.ceil((totalSec + 0.6) * 1000)),
-    };
-    this._activeSong = song;
+    this._finalizeSong(audioContext, songGain, sources, totalSec, 0.6);
   }
 
   _scheduleHornNote(audioContext, dest, midi, startTime, durationSec, gainLevel, sources) {
@@ -2484,35 +2215,9 @@ export class OcarinaSynth {
   }
 
   async _playConsensusSong(spec) {
-    const audioContext = this.getAudioContext();
-    if (!audioContext) return;
-    if (audioContext.state === 'suspended') {
-      try {
-        await audioContext.resume();
-      } catch (e) {
-        return;
-      }
-    }
-
-    const outputNode = this.getOutputNode
-      ? await this.getOutputNode()
-      : audioContext.destination;
-    if (!outputNode) return;
-
-    this.stopSong();
-    this._stopVoice(0.08);
-    this._heldNotes = [];
-
-    if (typeof this.onSongTriggered === 'function') {
-      this.onSongTriggered(spec.title);
-    }
-
-    const songGain = audioContext.createGain();
-    songGain.gain.value = 1.0;
-    songGain.connect(outputNode);
-
-    const sources = [];
-    const now = audioContext.currentTime + 0.03;
+    const ctx = await this._beginSong(spec.title);
+    if (!ctx) return;
+    const { audioContext, songGain, sources, now } = ctx;
 
     // Song-confirmed crystalline chime arpeggio
     const chimeNotes = spec.chime || [74, 77, 81, 86, 89, 93];
@@ -2696,24 +2401,15 @@ export class OcarinaSynth {
     }
 
     const totalSec = 0.72 + maxEndSec + 0.6;
-    const song = {
-      audioContext,
-      songGain,
-      sources,
-      cleanupTimer: setTimeout(() => {
-        if (this._activeSong === song) {
-          this._activeSong = null;
-        }
-        try { songGain.disconnect(); } catch (e) {}
-      }, Math.ceil((totalSec + 0.5) * 1000)),
-    };
-    this._activeSong = song;
+    this._finalizeSong(audioContext, songGain, sources, totalSec, 0.5);
   }
 
   /**
    * Stop any currently playing Easter egg song.
    */
   stopSong() {
+    this._songToken++;
+    this._songStarting = false;
     this._queuedSongId = null;
     this._queuedTriggerButtonId = null;
     if (this._pendingSongTimer !== null) {
@@ -2727,8 +2423,7 @@ export class OcarinaSynth {
     const { audioContext, songGain, sources } = song;
     const now = audioContext.currentTime;
     try {
-      songGain.gain.cancelScheduledValues(now);
-      songGain.gain.setValueAtTime(Math.max(0.0001, songGain.gain.value), now);
+      this._holdParam(songGain.gain, now, 0.0001);
       songGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.08);
     } catch (e) {}
     for (const src of sources) {
@@ -2743,9 +2438,10 @@ export class OcarinaSynth {
    * Press an ocarina button (monophonic with last-note priority).
    * @param {string} id - Button identifier (e.g. 'buttonL1').
    * @param {number} midi - MIDI note number.
+   * @param {{ recordForSongs?: boolean }} [options]
    */
-  pressNote(id, midi) {
-    if (this._activeSong || this._pendingSongTimer !== null || this._queuedSongId) {
+  pressNote(id, midi, { recordForSongs = true } = {}) {
+    if (this._activeSong || this._songStarting || this._pendingSongTimer !== null || this._queuedSongId) {
       this.stopSong();
     }
     this._heldNotes = this._heldNotes.filter((n) => n.id !== id);
@@ -2757,7 +2453,11 @@ export class OcarinaSynth {
       this._startVoice(midi);
     }
 
-    this._recordNoteAndCheckSongs(midi, id);
+    if (recordForSongs) {
+      this._recordNoteAndCheckSongs(midi, id);
+    } else {
+      this._recentNotes = [];
+    }
   }
 
   /**

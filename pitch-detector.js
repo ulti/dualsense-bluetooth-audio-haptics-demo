@@ -40,7 +40,12 @@ export class PitchDetector {
     this.basicPitch = null;
     this.basicPitchReady = false;
     this.basicPitchEvaluating = false;
+    this._basicPitchEpoch = 0;
     this.resampleRatio = 22050 / this.sampleRate;
+    this.bpResampleStep = this.sampleRate / 22050;
+    this.bpResamplePhase = 0;
+    this.bpPrevSample = 0;
+    this.bpHasPrevSample = false;
     // BasicPitch requires 22.05 kHz audio chunks.
     // 43844 samples = ~2 seconds window (AUDIO_N_SAMPLES in basic-pitch)
     this.basicPitchBufferSize = 43844;
@@ -72,10 +77,19 @@ export class PitchDetector {
     // SwiftF0 (ONNX Runtime Web WASM) state
     this.ort = null;
     this._ortInitPromise = null;
+    this._fullOrt = null;
+    this._fullOrtInitPromise = null;
     this.swiftF0Session = null;
+    this._swiftFminTensor = null;
+    this._swiftFmaxTensor = null;
     this.swiftF0Ready = false;
     this.swiftF0Evaluating = false;
+    this._swiftEpoch = 0;
     this.swiftResampleRatio = 16000 / this.sampleRate;
+    this.swiftResampleStep = this.sampleRate / 16000;
+    this.swiftResamplePhase = 0;
+    this.swiftPrevSample = 0;
+    this.swiftHasPrevSample = false;
     this.swiftBufferSize = 8000; // 0.5s at 16 kHz
     this.swiftBuffer = new Float32Array(this.swiftBufferSize);
     this.swiftBufferedSamples = 0;
@@ -95,25 +109,46 @@ export class PitchDetector {
     this.fcpeReady = false;
     this.rmvpe = null;
     this.rmvpeReady = false;
+    this._melF0InitPromises = new Map();
+    this.epoch = 0;
 
     this.init();
   }
 
-  reset() {
+  resetBasicPitch() {
+    this._basicPitchEpoch++;
     this.basicPitchBuffer.fill(0);
     this.basicPitchBufferedSamples = 0;
     this.lastBasicPitchEvalTime = 0;
+    this.bpResamplePhase = 0;
+    this.bpPrevSample = 0;
+    this.bpHasPrevSample = false;
+  }
 
+  resetHarmonicSalience() {
     this.salienceRingBuffer.fill(0);
     this.salienceSamplesSinceEval = 0;
     this.prevSalienceMidis.clear();
+  }
 
+  resetSwiftF0() {
+    this._swiftEpoch++;
     this.swiftBuffer.fill(0);
     this.swiftBufferedSamples = 0;
     this.lastSwiftEvalTime = 0;
+    this.swiftResamplePhase = 0;
+    this.swiftPrevSample = 0;
+    this.swiftHasPrevSample = false;
     this.swiftIsVoiced = false;
     this.swiftLastMidi = 0;
     this.swiftLastVoicedTime = 0;
+  }
+
+  reset() {
+    this.epoch++;
+    this.resetBasicPitch();
+    this.resetHarmonicSalience();
+    this.resetSwiftF0();
 
     if (this.jitMpe) {
       this.jitMpe.reset();
@@ -197,26 +232,41 @@ export class PitchDetector {
   }
 
   /**
-   * Resamples 48 kHz samples to 22.05 kHz and pushes into BasicPitch buffer
+   * Phase-continuous linear resampler (this.sampleRate -> 22.05 kHz) into BasicPitch buffer
    */
   accumulateBasicPitch(samples, currentTime) {
-    // Linear resampler: 48 kHz -> 22.05 kHz
-    const outLength = Math.floor(samples.length * this.resampleRatio);
+    const n = samples.length;
+    if (n === 0) return;
+
+    if (!this.bpHasPrevSample) {
+      this.bpPrevSample = samples[0];
+      this.bpHasPrevSample = true;
+      this.bpResamplePhase = 0;
+    }
+
+    const step = this.bpResampleStep;
+    let phase = this.bpResamplePhase;
+    const limit = n - 1;
+    const maxOut = Math.ceil((limit - phase) / step) + 2;
+    if (maxOut > 0 && this.basicPitchResampleScratch.length < maxOut) {
+      this.basicPitchResampleScratch = new Float32Array(maxOut);
+    }
+
+    const scratch = this.basicPitchResampleScratch;
+    let outLength = 0;
+    while (phase < limit) {
+      const idx = Math.floor(phase);
+      const frac = phase - idx;
+      const s0 = idx < 0 ? this.bpPrevSample : samples[idx];
+      const s1 = samples[idx + 1];
+      scratch[outLength++] = s0 + frac * (s1 - s0);
+      phase += step;
+    }
+    this.bpPrevSample = samples[n - 1];
+    this.bpResamplePhase = phase - n;
     if (outLength === 0) return;
 
-    if (this.basicPitchResampleScratch.length < outLength) {
-      this.basicPitchResampleScratch = new Float32Array(outLength);
-    }
-    const resampled = this.basicPitchResampleScratch.subarray(0, outLength);
-    for (let i = 0; i < outLength; i++) {
-      const srcPos = i / this.resampleRatio;
-      const idx = Math.floor(srcPos);
-      const frac = srcPos - idx;
-      const s0 = samples[idx] || 0;
-      const s1 = (idx + 1 < samples.length) ? samples[idx + 1] : s0;
-      resampled[i] = s0 + frac * (s1 - s0);
-    }
-
+    const resampled = scratch.subarray(0, outLength);
     // Shift basicPitchBuffer left and append resampled samples
     const num = Math.min(resampled.length, this.basicPitchBufferSize);
     this.basicPitchBuffer.set(this.basicPitchBuffer.subarray(num));
@@ -240,6 +290,8 @@ export class PitchDetector {
    */
   async evaluateBasicPitch(currentTime) {
     this.basicPitchEvaluating = true;
+    const epochAtStart = this.epoch;
+    const bpEpochAtStart = this._basicPitchEpoch;
 
     try {
       // Clone current buffer slice
@@ -258,6 +310,10 @@ export class PitchDetector {
         },
         () => {} // progress callback
       );
+
+      if (epochAtStart !== this.epoch || bpEpochAtStart !== this._basicPitchEpoch || !this.enableBasicPitch) {
+        return;
+      }
 
       if (latestFrames && latestFrames.length > 0) {
         // Pool over the recent ~120ms of frames using 2nd-highest frame probability
@@ -516,32 +572,60 @@ export class PitchDetector {
     }
   }
 
+  async _configureOrtWasmPaths(ort, probeFile = 'ort-wasm-simd-threaded.wasm') {
+    ort.env.wasm.numThreads = 1;
+    if (typeof self !== 'undefined' && self.location) {
+      const wasmCandidates = ['../ort/', './ort/', '/ort/', './node_modules/onnxruntime-web/dist/'];
+      for (const base of wasmCandidates) {
+        try {
+          const absBase = new URL(base, self.location.href).href;
+          const probe = await fetch(`${absBase}${probeFile}`, { method: 'HEAD' });
+          const contentType = probe.headers.get('content-type') || '';
+          if (probe.ok && !contentType.includes('text/html')) {
+            ort.env.wasm.wasmPaths = absBase;
+            return;
+          }
+        } catch (_) {}
+      }
+    }
+  }
+
   async _ensureOrt() {
     if (this.ort) return this.ort;
     if (this._ortInitPromise) return this._ortInitPromise;
     this._ortInitPromise = (async () => {
-      const ort = await import('onnxruntime-web/wasm');
-      ort.env.wasm.numThreads = 1;
-
-      if (typeof self !== 'undefined' && self.location) {
-        const wasmCandidates = ['../ort/', './ort/', '/ort/', './node_modules/onnxruntime-web/dist/', '/node_modules/onnxruntime-web/dist/'];
-        for (const base of wasmCandidates) {
-          try {
-            const absBase = new URL(base, self.location.href).href;
-            const probe = await fetch(`${absBase}ort-wasm-simd-threaded.wasm`, { method: 'HEAD' });
-            const contentType = probe.headers.get('content-type') || '';
-            if (probe.ok && !contentType.includes('text/html')) {
-              ort.env.wasm.wasmPaths = absBase;
-              break;
-            }
-          } catch (_) {}
-        }
+      try {
+        const ort = await import('onnxruntime-web/wasm');
+        await this._configureOrtWasmPaths(ort, 'ort-wasm-simd-threaded.wasm');
+        this.ort = ort;
+        return ort;
+      } catch (err) {
+        this._ortInitPromise = null;
+        throw err;
       }
-
-      this.ort = ort;
-      return ort;
     })();
     return this._ortInitPromise;
+  }
+
+  async _ensureFullOrt() {
+    if (this._fullOrt) return this._fullOrt;
+    if (this._fullOrtInitPromise) return this._fullOrtInitPromise;
+    this._fullOrtInitPromise = (async () => {
+      try {
+        const ort = await import('onnxruntime-web');
+        ort.env.wasm.proxy = false;
+        await this._configureOrtWasmPaths(ort, 'ort-wasm-simd-threaded.jsep.wasm');
+        if (!ort.env.wasm.wasmPaths) {
+          await this._configureOrtWasmPaths(ort, 'ort-wasm-simd-threaded.wasm');
+        }
+        this._fullOrt = ort;
+        return ort;
+      } catch (err) {
+        this._fullOrtInitPromise = null;
+        throw err;
+      }
+    })();
+    return this._fullOrtInitPromise;
   }
 
   async _fetchFirstModel(urls) {
@@ -609,6 +693,8 @@ export class PitchDetector {
         this.swiftF0Session = await ort.InferenceSession.create(modelBytes, {
           executionProviders: ['wasm'],
         });
+        this._swiftFminTensor = new ort.Tensor('float32', Float32Array.from([46.875]), []);
+        this._swiftFmaxTensor = new ort.Tensor('float32', Float32Array.from([2093.75]), []);
         this.swiftF0Ready = true;
         console.log('[PitchDetector] SwiftF0 ONNX model initialized.');
       } catch (err) {
@@ -621,6 +707,7 @@ export class PitchDetector {
 
   /**
    * Initialize an optional downloadable F0 engine ('fcpe' or 'rmvpe') from pre-downloaded ONNX bytes.
+   * Deduplicates concurrent loads for the same mode.
    * @param {'fcpe' | 'rmvpe'} mode
    * @param {ArrayBuffer | Uint8Array} modelBytes
    */
@@ -629,54 +716,79 @@ export class PitchDetector {
     if (isRmvpe && this.rmvpeReady) return this.rmvpe.provider;
     if (!isRmvpe && this.fcpeReady) return this.fcpe.provider;
 
-    // Load full onnxruntime-web (WebGPU + WASM) for heavy optional F0 models when WebGPU is available
-    let ort;
-    if (typeof navigator !== 'undefined' && navigator.gpu) {
-      ort = await import('onnxruntime-web');
-      ort.env.wasm.numThreads = 1;
-      ort.env.wasm.proxy = false;
-    } else {
-      ort = await this._ensureOrt();
+    const existing = this._melF0InitPromises.get(mode);
+    if (existing) return existing;
+
+    const loadPromise = (async () => {
+      // Load full onnxruntime-web (WebGPU + WASM) for heavy optional F0 models when WebGPU is available
+      const ort =
+        typeof navigator !== 'undefined' && navigator.gpu
+          ? await this._ensureFullOrt()
+          : await this._ensureOrt();
+
+      const engine = new MelF0Engine({
+        mode,
+        sampleRate: this.sampleRate,
+        onFrame: (frame) => {
+          if (isRmvpe) {
+            if (this.enableRmvpe && this.onRmvpeFrame) this.onRmvpeFrame(frame);
+          } else {
+            if (this.enableFcpe && this.onFcpeFrame) this.onFcpeFrame(frame);
+          }
+        },
+      });
+      await engine.init(ort, modelBytes);
+      if (isRmvpe) {
+        this.rmvpe = engine;
+        this.rmvpeReady = true;
+      } else {
+        this.fcpe = engine;
+        this.fcpeReady = true;
+      }
+      return engine.provider;
+    })();
+
+    this._melF0InitPromises.set(mode, loadPromise);
+    try {
+      return await loadPromise;
+    } finally {
+      this._melF0InitPromises.delete(mode);
     }
-    const engine = new MelF0Engine({
-      mode,
-      sampleRate: this.sampleRate,
-      onFrame: (frame) => {
-        if (isRmvpe) {
-          if (this.enableRmvpe && this.onRmvpeFrame) this.onRmvpeFrame(frame);
-        } else {
-          if (this.enableFcpe && this.onFcpeFrame) this.onFcpeFrame(frame);
-        }
-      },
-    });
-    await engine.init(ort, modelBytes);
-    if (isRmvpe) {
-      this.rmvpe = engine;
-      this.rmvpeReady = true;
-    } else {
-      this.fcpe = engine;
-      this.fcpeReady = true;
-    }
-    return engine.provider;
   }
 
   accumulateSwiftF0(samples, currentTime) {
-    const outLength = Math.floor(samples.length * this.swiftResampleRatio);
+    const n = samples.length;
+    if (n === 0) return;
+
+    if (!this.swiftHasPrevSample) {
+      this.swiftPrevSample = samples[0];
+      this.swiftHasPrevSample = true;
+      this.swiftResamplePhase = 0;
+    }
+
+    const step = this.swiftResampleStep;
+    let phase = this.swiftResamplePhase;
+    const limit = n - 1;
+    const maxOut = Math.ceil((limit - phase) / step) + 2;
+    if (maxOut > 0 && this.swiftResampleScratch.length < maxOut) {
+      this.swiftResampleScratch = new Float32Array(maxOut);
+    }
+
+    const scratch = this.swiftResampleScratch;
+    let outLength = 0;
+    while (phase < limit) {
+      const idx = Math.floor(phase);
+      const frac = phase - idx;
+      const s0 = idx < 0 ? this.swiftPrevSample : samples[idx];
+      const s1 = samples[idx + 1];
+      scratch[outLength++] = s0 + frac * (s1 - s0);
+      phase += step;
+    }
+    this.swiftPrevSample = samples[n - 1];
+    this.swiftResamplePhase = phase - n;
     if (outLength === 0) return;
 
-    if (this.swiftResampleScratch.length < outLength) {
-      this.swiftResampleScratch = new Float32Array(outLength);
-    }
-    const resampled = this.swiftResampleScratch.subarray(0, outLength);
-    for (let i = 0; i < outLength; i++) {
-      const srcPos = i / this.swiftResampleRatio;
-      const idx = Math.floor(srcPos);
-      const frac = srcPos - idx;
-      const s0 = samples[idx] || 0;
-      const s1 = samples[Math.min(idx + 1, samples.length - 1)] || 0;
-      resampled[i] = s0 + frac * (s1 - s0);
-    }
-
+    const resampled = scratch.subarray(0, outLength);
     const num = Math.min(resampled.length, this.swiftBufferSize);
     this.swiftBuffer.set(this.swiftBuffer.subarray(num));
     this.swiftBuffer.set(resampled.subarray(resampled.length - num), this.swiftBufferSize - num);
@@ -696,15 +808,23 @@ export class PitchDetector {
   async evaluateSwiftF0(currentTime) {
     if (!this.swiftF0Session || !this.ort) return;
     this.swiftF0Evaluating = true;
+    const epochAtStart = this.epoch;
+    const swiftEpochAtStart = this._swiftEpoch;
+    let audioTensor = null;
+    let res = null;
     try {
       const ort = this.ort;
       const audioCopy = this.swiftBuffer.slice(0);
+      audioTensor = new ort.Tensor('float32', audioCopy, [1, audioCopy.length]);
       const feeds = {
-        audio: new ort.Tensor('float32', audioCopy, [1, audioCopy.length]),
-        fmin: new ort.Tensor('float32', Float32Array.from([46.875]), []),
-        fmax: new ort.Tensor('float32', Float32Array.from([2093.75]), []),
+        audio: audioTensor,
+        fmin: this._swiftFminTensor || (this._swiftFminTensor = new ort.Tensor('float32', Float32Array.from([46.875]), [])),
+        fmax: this._swiftFmaxTensor || (this._swiftFmaxTensor = new ort.Tensor('float32', Float32Array.from([2093.75]), [])),
       };
-      const res = await this.swiftF0Session.run(feeds);
+      res = await this.swiftF0Session.run(feeds);
+      if (epochAtStart !== this.epoch || swiftEpochAtStart !== this._swiftEpoch || !this.enableSwiftF0) {
+        return;
+      }
       const pitches = res.pitch.data;
       const confidences = res.confidence.data;
       const len = pitches.length;
@@ -754,6 +874,11 @@ export class PitchDetector {
     } catch (err) {
       console.warn('[PitchDetector] SwiftF0 inference error:', err);
     } finally {
+      try { audioTensor?.dispose?.(); } catch (_) {}
+      if (res) {
+        try { res.pitch?.dispose?.(); } catch (_) {}
+        try { res.confidence?.dispose?.(); } catch (_) {}
+      }
       this.swiftF0Evaluating = false;
     }
   }

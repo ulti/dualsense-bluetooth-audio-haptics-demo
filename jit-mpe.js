@@ -292,6 +292,7 @@ export class JitMpeEngine {
 
     // Streaming ONNX state & frame queue
     this.state = null;
+    this._inFlightState = null;
     this.frameQueue = [];
     this.maxQueueFrames = 16;
     this.draining = false;
@@ -322,7 +323,9 @@ export class JitMpeEngine {
   }
 
   _resetModelState() {
-    this._disposeState(this.state);
+    if (this.state && this.state !== this._inFlightState) {
+      this._disposeState(this.state);
+    }
     this.state = null;
     this.metaHistory = [];
     this.prevActiveMidis.clear();
@@ -546,39 +549,59 @@ export class JitMpeEngine {
       while (this.frameQueue.length > 0 && this.ready) {
         const epochAtStart = this.epoch;
         const item = this.frameQueue.shift();
-        if (!item || !this.state) break;
+        const inFlightState = this.state;
+        if (!item || !inFlightState) break;
 
-        const frameTensor = new this.ort.Tensor('float32', item.features, [1, 1, 2, BANDS]);
-        const feeds = {
-          ...this.state,
-          frame: frameTensor,
-        };
+        let frameTensor = null;
+        let outMap = null;
+        let presTensor = null;
+        let onsetTensor = null;
+        let stateConsumed = false;
+        this._inFlightState = inFlightState;
+        try {
+          frameTensor = new this.ort.Tensor('float32', item.features, [1, 1, 2, BANDS]);
+          const feeds = {
+            ...inFlightState,
+            frame: frameTensor,
+          };
 
-        const outMap = await this.session.run(feeds);
-        try { frameTensor.dispose?.(); } catch (_) {}
+          outMap = await this.session.run(feeds);
 
-        if (epochAtStart !== this.epoch) {
-          this._disposeState(outMap);
-          continue;
+          if (epochAtStart !== this.epoch || this.state !== inFlightState) {
+            this._disposeState(outMap);
+            outMap = null;
+            continue;
+          }
+
+          presTensor = outMap.presence;
+          onsetTensor = outMap.onset;
+          const presData = presTensor.data;   // [88 * 5]
+          const onsetData = onsetTensor.data; // [88 * 3]
+
+          const nextState = {};
+          for (const spec of STATE_SPECS) {
+            nextState[spec.inName] = outMap[spec.outName];
+          }
+          this.state = nextState;
+          stateConsumed = true;
+          outMap = null;
+          this._disposeState(inFlightState);
+
+          this._emitDecodedFrame(presData, onsetData, item);
+        } finally {
+          if (this._inFlightState === inFlightState) {
+            this._inFlightState = null;
+          }
+          try { frameTensor?.dispose?.(); } catch (_) {}
+          try { presTensor?.dispose?.(); } catch (_) {}
+          try { onsetTensor?.dispose?.(); } catch (_) {}
+          if (outMap) {
+            this._disposeState(outMap);
+          }
+          if (!stateConsumed && this.state !== inFlightState) {
+            this._disposeState(inFlightState);
+          }
         }
-
-        const presTensor = outMap.presence;
-        const onsetTensor = outMap.onset;
-        const presData = presTensor.data;   // [88 * 5]
-        const onsetData = onsetTensor.data; // [88 * 3]
-
-        const prevState = this.state;
-        const nextState = {};
-        for (const spec of STATE_SPECS) {
-          nextState[spec.inName] = outMap[spec.outName];
-        }
-        this.state = nextState;
-        this._disposeState(prevState);
-
-        this._emitDecodedFrame(presData, onsetData, item);
-
-        try { presTensor.dispose?.(); } catch (_) {}
-        try { onsetTensor.dispose?.(); } catch (_) {}
       }
     } catch (err) {
       console.warn('[JitMpeEngine] Inference error:', err);

@@ -28,6 +28,9 @@ export class PianoSynth {
     this.getOutputNode = getOutputNode;
     /** @type {Map<number, { stop: (releaseSec?: number) => void }>} */
     this._activeVoices = new Map();
+    /** @type {Map<number, number>} */
+    this._noteTokens = new Map();
+    this._stopEpoch = 0;
     this._hammerBuffer = null;
     this._hammerBufferContext = null;
   }
@@ -56,7 +59,11 @@ export class PianoSynth {
    */
   async noteOn(midi, velocity = 0.85) {
     const audioContext = this.getAudioContext();
-    if (!audioContext) return;
+    if (!audioContext || audioContext.state === 'closed') return;
+    const stopEpoch = this._stopEpoch;
+    const noteToken = (this._noteTokens.get(midi) || 0) + 1;
+    this._noteTokens.set(midi, noteToken);
+
     if (audioContext.state === 'suspended') {
       try {
         await audioContext.resume();
@@ -64,14 +71,20 @@ export class PianoSynth {
         return;
       }
     }
+    if (stopEpoch !== this._stopEpoch || this._noteTokens.get(midi) !== noteToken || audioContext.state === 'closed') {
+      return;
+    }
 
     const outputNode = this.getOutputNode
       ? await this.getOutputNode()
       : audioContext.destination;
     if (!outputNode) return;
+    if (stopEpoch !== this._stopEpoch || this._noteTokens.get(midi) !== noteToken || audioContext.state === 'closed') {
+      return;
+    }
 
     // Damp any already-sounding voice on the same key before re-striking.
-    this.noteOff(midi, 0.03);
+    this._stopActiveVoice(midi, 0.03);
 
     const v = Math.max(0.05, Math.min(1, velocity));
     const freq = midiToFreq(midi);
@@ -165,9 +178,13 @@ export class PianoSynth {
         const t = audioContext.currentTime;
         const rel = Math.max(0.015, releaseSec);
         try {
-          voiceGain.gain.cancelScheduledValues(t);
-          const currentVal = Math.max(0.0001, voiceGain.gain.value);
-          voiceGain.gain.setValueAtTime(currentVal, t);
+          if (typeof voiceGain.gain.cancelAndHoldAtTime === 'function') {
+            voiceGain.gain.cancelAndHoldAtTime(t);
+          } else {
+            const currentVal = Math.max(0.0001, voiceGain.gain.value);
+            voiceGain.gain.cancelScheduledValues(t);
+            voiceGain.gain.setValueAtTime(currentVal, t);
+          }
           voiceGain.gain.exponentialRampToValueAtTime(0.0001, t + rel);
         } catch (e) {}
         for (const src of sources) {
@@ -184,12 +201,7 @@ export class PianoSynth {
     this._activeVoices.set(midi, voice);
   }
 
-  /**
-   * Release an active note (simulating the piano key damper).
-   * @param {number} midi
-   * @param {number} [releaseSec=RELEASE_SEC]
-   */
-  noteOff(midi, releaseSec = RELEASE_SEC) {
+  _stopActiveVoice(midi, releaseSec = RELEASE_SEC) {
     const voice = this._activeVoices.get(midi);
     if (voice) {
       this._activeVoices.delete(midi);
@@ -198,9 +210,21 @@ export class PianoSynth {
   }
 
   /**
+   * Release an active note (simulating the piano key damper).
+   * @param {number} midi
+   * @param {number} [releaseSec=RELEASE_SEC]
+   */
+  noteOff(midi, releaseSec = RELEASE_SEC) {
+    this._noteTokens.set(midi, (this._noteTokens.get(midi) || 0) + 1);
+    this._stopActiveVoice(midi, releaseSec);
+  }
+
+  /**
    * Release all currently sounding notes.
    */
   stopAll() {
+    this._stopEpoch++;
+    this._noteTokens.clear();
     for (const voice of this._activeVoices.values()) {
       voice.stop(0.05);
     }

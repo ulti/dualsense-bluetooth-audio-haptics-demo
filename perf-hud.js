@@ -77,10 +77,23 @@ export class PerfHud {
         this._rafId = null;
       }
       this._stopObservers();
+      this._clearUserTimingMeasures();
+    }
+  }
+
+  _clearUserTimingMeasures() {
+    if (typeof performance === 'undefined' || typeof performance.clearMeasures !== 'function') return;
+    for (const name of this._metrics.keys()) {
+      try {
+        performance.clearMeasures(`perf:${name}`);
+      } catch {
+        // Ignore browser-specific User Timing restrictions
+      }
     }
   }
 
   reset() {
+    this._clearUserTimingMeasures();
     this._metrics.clear();
     this._loafCount = 0;
     this._worstLoafMs = 0;
@@ -103,8 +116,10 @@ export class PerfHud {
     } finally {
       const duration = performance.now() - start;
       this.record(name, duration);
+      const measureName = `perf:${name}`;
       try {
-        performance.measure(`perf:${name}`, { start, duration });
+        performance.measure(measureName, { start, duration });
+        performance.clearMeasures(measureName);
       } catch {
         // Ignore if User Timing API rejects options in older browsers
       }

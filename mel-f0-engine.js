@@ -287,6 +287,7 @@ export class MelF0Engine {
     this.provider = 'wasm';
     this.ready = false;
     this.evaluating = false;
+    this.epoch = 0;
 
     // Voicing / onset tracking
     this.isVoiced = false;
@@ -325,6 +326,7 @@ export class MelF0Engine {
   }
 
   reset() {
+    this.epoch++;
     this.resampler.reset();
     this.pcmLen = 0;
     this.pcmEndTime = 0;
@@ -416,10 +418,12 @@ export class MelF0Engine {
     if (!this.session || !this.ort) return;
     this.evaluating = true;
 
+    const epochAtStart = this.epoch;
     const W = this.windowFrames;
     const snapshotEndCount = this.melFrameCount;
     const snapshotTimes = this.melTimes.slice(0);
-    let inputTensor;
+    let inputTensor = null;
+    let res = null;
 
     if (this.isRmvpe) {
       // RMVPE expects [1, 128, W] (channels-first)
@@ -438,12 +442,14 @@ export class MelF0Engine {
     }
 
     try {
-      let res;
       try {
         res = await this.session.run({ mel: inputTensor });
       } catch (runErr) {
         if (this.provider === 'webgpu' && this._cachedModelBytes) {
           console.warn(`[MelF0Engine:${this.mode}] WebGPU run failed, falling back to WASM:`, runErr);
+          const oldSession = this.session;
+          this.session = null;
+          try { await oldSession?.release?.(); } catch (_) {}
           this.session = await this.ort.InferenceSession.create(this._cachedModelBytes, {
             executionProviders: ['wasm'],
           });
@@ -460,12 +466,16 @@ export class MelF0Engine {
         this._cachedModelBytes = null;
       }
 
+      // Discard stale window outputs if reset() occurred while inference was pending
+      if (epochAtStart !== this.epoch) return;
+
       // Emit every newly decoded interior frame from lastEmittedFrameIndex+1 .. (snapshotEndCount - 1 - edgeMargin)
       const windowStartGlobal = snapshotEndCount - W;
       const latestSafeGlobal = snapshotEndCount - 1 - this.edgeMargin;
       const firstGlobal = Math.max(windowStartGlobal + this.edgeMargin, this.lastEmittedFrameIndex + 1);
 
       for (let gIdx = firstGlobal; gIdx <= latestSafeGlobal; gIdx++) {
+        if (epochAtStart !== this.epoch) return;
         const localT = gIdx - windowStartGlobal;
         if (localT < 0 || localT >= W) continue;
         this._decodeAndEmitFrame(probs, localT * N_CLASS, snapshotTimes[localT]);
@@ -474,6 +484,12 @@ export class MelF0Engine {
     } catch (err) {
       console.warn(`[MelF0Engine:${this.mode}] Inference error:`, err);
     } finally {
+      try { inputTensor?.dispose?.(); } catch (_) {}
+      if (res) {
+        for (const key of Object.keys(res)) {
+          try { res[key]?.dispose?.(); } catch (_) {}
+        }
+      }
       this.evaluating = false;
     }
   }

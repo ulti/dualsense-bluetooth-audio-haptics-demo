@@ -82,25 +82,35 @@
 
       <div id="audio-card" class="feature-grid audio-grid" hidden>
         <!-- Row 1: Capture | Sound | Haptics | Lights -->
-        <button id="toggle-audio-btn" class="btn btn-success capture-tile-btn" type="button" data-haptic="custom" aria-label="Start capture" disabled>
-          <span id="capture-idle-label" class="capture-idle-label">▶ Start capture</span>
-          <span id="capture-meter-wrap" class="capture-meter-wrap" aria-hidden="true" hidden>
+        <button id="toggle-audio-btn" class="btn capture-tile-btn" type="button" data-haptic="custom" aria-label="Start Capture" disabled>
+          <span id="capture-meter-wrap" class="capture-meter-wrap" aria-hidden="true">
             <canvas id="capture-meter-canvas" width="120" height="60"></canvas>
           </span>
-          <span id="capture-stop-overlay" class="capture-stop-overlay" aria-hidden="true" hidden>
-            <span class="capture-stop-text">Stop capturing</span>
+          <span id="capture-stop-overlay" class="capture-stop-overlay" aria-hidden="true">
+            <span id="capture-overlay-text" class="capture-stop-text">Start Capture</span>
           </span>
         </button>
 
         <div id="sound-tile" class="tile-carved tile-carved--stacked audio-tile--sound is-enabled">
           <button id="toggle-sound-btn" class="btn audio-toggle-btn" aria-pressed="true"><span class="spectrum-toggle-switch" aria-hidden="true"></span><span class="tile-toggle-title">Sound</span></button>
           <div class="tile-cutout-stack">
-            <div class="segmented-radio segmented-radio--cutout" role="radiogroup" aria-label="Audio output target">
-              <button id="audio-target-speaker-btn" class="segmented-option is-active" role="radio" aria-checked="true">Speaker</button>
-              <button id="audio-target-headset-btn" class="segmented-option" role="radio" aria-checked="false">Headset</button>
-            </div>
+            <button
+              id="audio-target-radio"
+              type="button"
+              class="segmented-radio segmented-radio--cutout"
+              data-lr-toggle="true"
+              data-haptic="custom"
+              aria-label="Audio output target: Speaker"
+            >
+              <canvas id="audio-target-canvas" class="segmented-tri-canvas" aria-hidden="true"></canvas>
+              <span id="audio-target-speaker-btn" class="segmented-option is-active">Speaker</span>
+              <span id="audio-target-headset-btn" class="segmented-option">Headset</span>
+            </button>
             <div class="tile-cutout-pill">
-              <input type="range" id="volume-slider" min="0" max="100" step="1" value="80" style="--range-pct: 80%;" aria-label="Sound volume">
+              <div class="tri-slider-wrap">
+                <canvas id="volume-slider-canvas" class="tri-slider-canvas" aria-hidden="true"></canvas>
+                <input type="range" id="volume-slider" min="0" max="100" step="1" value="80" style="--range-pct: 80%;" aria-label="Sound volume">
+              </div>
               <span class="tile-cutout-val"><span id="volume-val">80</span>%</span>
             </div>
           </div>
@@ -116,27 +126,48 @@
               tabindex="0"
               aria-label="Low pass cutoff frequency"
               aria-valuemin="20"
-              aria-valuemax="500"
+              aria-valuemax="1000"
               aria-valuenow="150"
               title="Haptic Low-Pass Filter: 150 Hz"
             >
               <canvas id="filter-response-canvas"></canvas>
             </div>
             <div class="tile-cutout-pill">
-              <input type="range" id="haptic-amp-slider" min="0" max="100" step="5" value="50" style="--range-pct: 50%;" aria-label="Haptics intensity">
+              <div class="tri-slider-wrap">
+                <canvas id="haptic-amp-slider-canvas" class="tri-slider-canvas" aria-hidden="true"></canvas>
+                <input type="range" id="haptic-amp-slider" min="0" max="100" step="5" value="50" style="--range-pct: 50%;" aria-label="Haptics intensity">
+              </div>
               <span class="tile-cutout-val"><span id="haptic-amp-val">50</span>%</span>
             </div>
           </div>
         </div>
 
-        <button id="toggle-lights-btn" class="btn audio-toggle-btn audio-tile--lights" aria-pressed="true"><span class="spectrum-toggle-switch" aria-hidden="true"></span><span class="tile-toggle-title">Lights</span></button>
+        <button id="toggle-lights-btn" class="btn audio-toggle-btn audio-tile--lights" aria-pressed="true">
+          <span class="lights-tile-header">
+            <span class="spectrum-toggle-switch" aria-hidden="true"></span>
+            <span class="tile-toggle-title">Lights</span>
+          </span>
+          <span class="lights-lane-well" aria-hidden="true">
+            <canvas id="lights-lane-canvas"></canvas>
+          </span>
+        </button>
 
         <!-- Row 2: FFT | Beats | Notes | Frequency -->
-        <label class="spectrum-tile-solo spectrum-tile--fft" for="toggle-fft-cb">
-          <input type="checkbox" id="toggle-fft-cb" class="sr-only" checked>
-          <span class="spectrum-toggle-switch" aria-hidden="true"></span>
-          <span class="spectrum-toggle-label">FFT</span>
-        </label>
+        <div class="tile-carved spectrum-tile spectrum-tile--fft">
+          <label class="spectrum-tile-btn" for="toggle-fft-cb">
+            <input type="checkbox" id="toggle-fft-cb" class="sr-only" checked>
+            <span class="spectrum-toggle-switch" aria-hidden="true"></span>
+            <span class="spectrum-toggle-label">FFT</span>
+          </label>
+          <select id="fft-size-select" class="spectrum-select-pill" aria-label="FFT window size">
+            <option value="1024">1024 pts</option>
+            <option value="2048">2048 pts</option>
+            <option value="4096">4096 pts</option>
+            <option value="8192">8192 pts</option>
+            <option value="16384" selected>16384 pts</option>
+            <option value="32768">32768 pts</option>
+          </select>
+        </div>
 
         <div class="tile-carved spectrum-tile spectrum-tile--beats">
           <label class="spectrum-tile-btn" for="toggle-beats-cb">

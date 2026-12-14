@@ -39,6 +39,11 @@ function applyAxisMap(vec, map) {
 // Quaternion & Vector3 Math Helpers
 // ============================================================================
 
+function softDeadband(val, db) {
+  const a = Math.abs(val);
+  return a <= db ? 0 : Math.sign(val) * (a - db);
+}
+
 function quatIdentity() {
   return { w: 1, x: 0, y: 0, z: 0 };
 }
@@ -50,18 +55,34 @@ function quatNormalize(q) {
   return { w: q.w * inv, x: q.x * inv, y: q.y * inv, z: q.z * inv };
 }
 
-function quatMultiply(a, b) {
-  return {
-    w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
-    x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-    y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-    z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-  };
+function quatNormalizeInto(out, w, x, y, z) {
+  const len = Math.hypot(w, x, y, z);
+  if (len < 1e-8) {
+    out.w = 1; out.x = 0; out.y = 0; out.z = 0;
+    return out;
+  }
+  const inv = 1 / len;
+  out.w = w * inv;
+  out.x = x * inv;
+  out.y = y * inv;
+  out.z = z * inv;
+  return out;
 }
 
-function quatSlerp(a, b, t) {
-  let cosHalfTheta = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
+function quatMultiplyInto(out, a, b) {
+  const aw = a.w, ax = a.x, ay = a.y, az = a.z;
+  const bw = b.w, bx = b.x, by = b.y, bz = b.z;
+  out.w = aw * bw - ax * bx - ay * by - az * bz;
+  out.x = aw * bx + ax * bw + ay * bz - az * by;
+  out.y = aw * by - ax * bz + ay * bw + az * bx;
+  out.z = aw * bz + ax * by - ay * bx + az * bw;
+  return out;
+}
+
+function quatSlerpInto(out, a, b, t) {
+  const aw = a.w, ax = a.x, ay = a.y, az = a.z;
   let bw = b.w, bx = b.x, by = b.y, bz = b.z;
+  let cosHalfTheta = aw * bw + ax * bx + ay * by + az * bz;
 
   if (cosHalfTheta < 0) {
     cosHalfTheta = -cosHalfTheta;
@@ -69,50 +90,50 @@ function quatSlerp(a, b, t) {
   }
 
   if (cosHalfTheta >= 0.9995) {
-    return quatNormalize({
-      w: a.w + t * (bw - a.w),
-      x: a.x + t * (bx - a.x),
-      y: a.y + t * (by - a.y),
-      z: a.z + t * (bz - a.z),
-    });
+    return quatNormalizeInto(
+      out,
+      aw + t * (bw - aw),
+      ax + t * (bx - ax),
+      ay + t * (by - ay),
+      az + t * (bz - az)
+    );
   }
 
   const halfTheta = Math.acos(Math.min(1, cosHalfTheta));
   const sinHalfTheta = Math.sqrt(1 - cosHalfTheta * cosHalfTheta);
   if (sinHalfTheta < 1e-6) {
-    return quatNormalize({
-      w: 0.5 * (a.w + bw),
-      x: 0.5 * (a.x + bx),
-      y: 0.5 * (a.y + by),
-      z: 0.5 * (a.z + bz),
-    });
+    return quatNormalizeInto(
+      out,
+      0.5 * (aw + bw),
+      0.5 * (ax + bx),
+      0.5 * (ay + by),
+      0.5 * (az + bz)
+    );
   }
 
   const ratioA = Math.sin((1 - t) * halfTheta) / sinHalfTheta;
   const ratioB = Math.sin(t * halfTheta) / sinHalfTheta;
-  return {
-    w: a.w * ratioA + bw * ratioB,
-    x: a.x * ratioA + bx * ratioB,
-    y: a.y * ratioA + by * ratioB,
-    z: a.z * ratioA + bz * ratioB,
-  };
+  out.w = aw * ratioA + bw * ratioB;
+  out.x = ax * ratioA + bx * ratioB;
+  out.y = ay * ratioA + by * ratioB;
+  out.z = az * ratioA + bz * ratioB;
+  return out;
 }
 
-function rotateVecByQuat(v, q) {
+function rotateVecByQuatInto(out, vx, vy, vz, q) {
   const { w, x, y, z } = q;
-  const uvx = y * v.z - z * v.y;
-  const uvy = z * v.x - x * v.z;
-  const uvz = x * v.y - y * v.x;
+  const uvx = y * vz - z * vy;
+  const uvy = z * vx - x * vz;
+  const uvz = x * vy - y * vx;
 
   const uuvx = y * uvz - z * uvy;
   const uuvy = z * uvx - x * uvz;
   const uuvz = x * uvy - y * uvx;
 
-  return {
-    x: v.x + 2 * (w * uvx + uuvx),
-    y: v.y + 2 * (w * uvy + uuvy),
-    z: v.z + 2 * (w * uvz + uuvz),
-  };
+  out.x = vx + 2 * (w * uvx + uuvx);
+  out.y = vy + 2 * (w * uvy + uuvy);
+  out.z = vz + 2 * (w * uvz + uuvz);
+  return out;
 }
 
 /**
@@ -186,6 +207,11 @@ export class OrientationFilter {
     this.lastTimestampMs = null;
     this.lastSensorTimestamp = null;
     this.accelTrust = 1;
+    // Pre-allocated scratch structs to keep 250 Hz IMU update allocation-free
+    this._rawGyroScratch = { x: 0, y: 0, z: 0 };
+    this._worldLinScratch = { x: 0, y: 0, z: 0 };
+    this._qYawScratch = { w: 1, x: 0, y: 0, z: 0 };
+    this._qTmpScratch = { w: 1, x: 0, y: 0, z: 0 };
   }
 
   setAutoRecenter(active) {
@@ -206,16 +232,46 @@ export class OrientationFilter {
     return JSON.parse(JSON.stringify(this.axisMap));
   }
 
-  setConnected(connected) {
-    this.isConnected = Boolean(connected);
-  }
-
   setSmoothing(value) {
     this.smoothing = Math.max(0, Math.min(0.95, value));
   }
 
   reset() {
     this._initState();
+  }
+
+  _integrateWorldAxis(axis, accelG, dt, isStationary, velDecay) {
+    const prevV = this.worldVelocity[axis];
+    if (isStationary) {
+      this._brakeLockout[axis] = 0;
+      const nextV = prevV * velDecay;
+      this.worldVelocity[axis] = Math.abs(nextV) < 0.002 ? 0 : nextV;
+      return;
+    }
+
+    let aG = accelG;
+    if (this._brakeLockout[axis] > 0) {
+      this._brakeLockout[axis] = Math.max(0, this._brakeLockout[axis] - dt);
+      if (Math.sign(aG) === this._brakeSign[axis] && Math.abs(aG) < 0.12) {
+        aG = 0;
+      } else if (Math.abs(aG) >= 0.12) {
+        this._brakeLockout[axis] = 0;
+      }
+    }
+
+    const dv = aG * 9.80665 * dt;
+    let nextV = prevV * velDecay + dv;
+
+    // Prevent deceleration braking tail from overshooting past zero into backward snap
+    if (prevV !== 0 && Math.sign(prevV) === -Math.sign(dv) && Math.sign(nextV) !== Math.sign(prevV)) {
+      if (Math.abs(prevV) > 0.02 || Math.abs(dv) > 0.01) {
+        this._brakeLockout[axis] = 0.09;
+        this._brakeSign[axis] = Math.sign(dv);
+      }
+      nextV = 0;
+    }
+
+    this.worldVelocity[axis] = Math.max(-5, Math.min(5, nextV));
   }
 
   /**
@@ -226,28 +282,28 @@ export class OrientationFilter {
   update(motion, nowMs = performance.now()) {
     if (!motion || !motion.accel || !motion.gyro) return this.displayQuat;
 
-    const mappedAccel = applyAxisMap(motion.accel.g, this.axisMap.accel);
-    const rawGyroNoBias = {
-      x: motion.gyro.rad.x - this.gyroBias.x,
-      y: motion.gyro.rad.y - this.gyroBias.y,
-      z: motion.gyro.rad.z - this.gyroBias.z,
-    };
-    const mappedGyro = applyAxisMap(rawGyroNoBias, this.axisMap.gyro);
+    const am = this.axisMap.accel;
+    const gm = this.axisMap.gyro;
+    const ag = motion.accel.g;
+    const axRaw = ag[am.x.axis] * am.x.sign;
+    const ayRaw = ag[am.y.axis] * am.y.sign;
+    const azRaw = ag[am.z.axis] * am.z.sign;
 
-    const axRaw = mappedAccel.x;
-    const ayRaw = mappedAccel.y;
-    const azRaw = mappedAccel.z;
+    const rawGyroNoBias = this._rawGyroScratch;
+    rawGyroNoBias.x = motion.gyro.rad.x - this.gyroBias.x;
+    rawGyroNoBias.y = motion.gyro.rad.y - this.gyroBias.y;
+    rawGyroNoBias.z = motion.gyro.rad.z - this.gyroBias.z;
 
-    let gx = mappedGyro.x;
-    let gy = mappedGyro.y;
-    let gz = mappedGyro.z;
+    let gx = rawGyroNoBias[gm.x.axis] * gm.x.sign;
+    let gy = rawGyroNoBias[gm.y.axis] * gm.y.sign;
+    let gz = rawGyroNoBias[gm.z.axis] * gm.z.sign;
 
-    this.lastAccel = { x: axRaw, y: ayRaw, z: azRaw };
-    this.lastGyro = {
-      x: Math.abs(gx) < this.gyroDeadbandRad ? 0 : gx,
-      y: Math.abs(gy) < this.gyroDeadbandRad ? 0 : gy,
-      z: Math.abs(gz) < this.gyroDeadbandRad ? 0 : gz,
-    };
+    this.lastAccel.x = axRaw;
+    this.lastAccel.y = ayRaw;
+    this.lastAccel.z = azRaw;
+    this.lastGyro.x = Math.abs(gx) < this.gyroDeadbandRad ? 0 : gx;
+    this.lastGyro.y = Math.abs(gy) < this.gyroDeadbandRad ? 0 : gy;
+    this.lastGyro.z = Math.abs(gz) < this.gyroDeadbandRad ? 0 : gz;
 
     // Determine dt in seconds from DualSense 3 MHz hardware sensor timestamp when available,
     // falling back to wall-clock delta only if the hardware timestamp is missing or jumped.
@@ -268,11 +324,16 @@ export class OrientationFilter {
     if (!this.hasInitialized) {
       const mag = Math.hypot(axRaw, ayRaw, azRaw);
       if (mag > 0.2) {
-        this.filteredAccel = { x: axRaw, y: ayRaw, z: azRaw };
-        this._accelMean = { x: axRaw, y: ayRaw, z: azRaw };
+        this.filteredAccel.x = axRaw;
+        this.filteredAccel.y = ayRaw;
+        this.filteredAccel.z = azRaw;
+        this._accelMean.x = axRaw;
+        this._accelMean.y = ayRaw;
+        this._accelMean.z = azRaw;
         this._accelVar = 0;
-        this.quat = this._quatFromAccel(axRaw / mag, ayRaw / mag, azRaw / mag);
-        this.displayQuat = { ...this.quat };
+        const initQ = this._quatFromAccel(axRaw / mag, ayRaw / mag, azRaw / mag);
+        this.quat.w = initQ.w; this.quat.x = initQ.x; this.quat.y = initQ.y; this.quat.z = initQ.z;
+        this.displayQuat.w = initQ.w; this.displayQuat.x = initQ.x; this.displayQuat.y = initQ.y; this.displayQuat.z = initQ.z;
         this.hasInitialized = true;
       }
       return this.displayQuat;
@@ -368,12 +429,13 @@ export class OrientationFilter {
     // 4. Integrate quaternion kinematics: q_dot = 0.5 * q * (0, gx, gy, gz)
     const { w, x, y, z } = this.quat;
     const halfDt = 0.5 * dt;
-    this.quat = quatNormalize({
-      w: w + (-x * gx - y * gy - z * gz) * halfDt,
-      x: x + (w * gx + y * gz - z * gy) * halfDt,
-      y: y + (w * gy - x * gz + z * gx) * halfDt,
-      z: z + (w * gz + x * gy - y * gx) * halfDt,
-    });
+    quatNormalizeInto(
+      this.quat,
+      w + (-x * gx - y * gy - z * gz) * halfDt,
+      x + (w * gx + y * gz - z * gy) * halfDt,
+      y + (w * gy - x * gz + z * gx) * halfDt,
+      z + (w * gz + x * gy - y * gx) * halfDt
+    );
 
     // 4a. Subtract gravity using the newly updated quaternion and estimate world velocity
     {
@@ -386,34 +448,25 @@ export class OrientationFilter {
       const ly = ayRaw - vy;
       const lz = azRaw - vz;
 
-      const softDeadband = (val, db) => {
-        const a = Math.abs(val);
-        return a <= db ? 0 : Math.sign(val) * (a - db);
-      };
-
-      this.linearAccel = {
-        x: softDeadband(lx, 0.015),
-        y: softDeadband(ly, 0.015),
-        z: softDeadband(lz, 0.015),
-      };
+      this.linearAccel.x = softDeadband(lx, 0.015);
+      this.linearAccel.y = softDeadband(ly, 0.015);
+      this.linearAccel.z = softDeadband(lz, 0.015);
 
       // High-pass filtered linear accel for visual haptic chassis vibration (avoids braking kick)
       const hpAlpha = 1 - Math.exp(-dt / 0.012);
       this._linAccelLow.x += hpAlpha * (lx - this._linAccelLow.x);
       this._linAccelLow.y += hpAlpha * (ly - this._linAccelLow.y);
       this._linAccelLow.z += hpAlpha * (lz - this._linAccelLow.z);
-      this.hapticAccel = {
-        x: lx - this._linAccelLow.x,
-        y: ly - this._linAccelLow.y,
-        z: lz - this._linAccelLow.z,
-      };
+      this.hapticAccel.x = lx - this._linAccelLow.x;
+      this.hapticAccel.y = ly - this._linAccelLow.y;
+      this.hapticAccel.z = lz - this._linAccelLow.z;
 
       // Attenuate velocity integration only during genuinely fast rotations where
       // lever-arm (centripetal/tangential) acceleration becomes significant (>60 deg/s),
       // so normal wrist wobble during handheld translation still moves freely.
       const rotVelTrust = Math.exp(-Math.pow(gyroMag / (90 * DEG_TO_RAD), 2));
 
-      const worldLin = rotateVecByQuat({ x: lx, y: ly, z: lz }, q);
+      const worldLin = rotateVecByQuatInto(this._worldLinScratch, lx, ly, lz, q);
       const wlx = softDeadband(worldLin.x, 0.015) * rotVelTrust;
       const wly = softDeadband(worldLin.y, 0.015) * rotVelTrust;
       const wlz = softDeadband(worldLin.z, 0.015) * rotVelTrust;
@@ -437,43 +490,9 @@ export class OrientationFilter {
           ? Math.exp(-dt / 0.08)
           : Math.exp(-dt / 8.0);
 
-      const integrateAxis = (axis, accelG) => {
-        const prevV = this.worldVelocity[axis];
-        if (isStationary) {
-          this._brakeLockout[axis] = 0;
-          const nextV = prevV * velDecay;
-          this.worldVelocity[axis] = Math.abs(nextV) < 0.002 ? 0 : nextV;
-          return;
-        }
-
-        let aG = accelG;
-        if (this._brakeLockout[axis] > 0) {
-          this._brakeLockout[axis] = Math.max(0, this._brakeLockout[axis] - dt);
-          if (Math.sign(aG) === this._brakeSign[axis] && Math.abs(aG) < 0.12) {
-            aG = 0;
-          } else if (Math.abs(aG) >= 0.12) {
-            this._brakeLockout[axis] = 0;
-          }
-        }
-
-        const dv = aG * 9.80665 * dt;
-        let nextV = prevV * velDecay + dv;
-
-        // Prevent deceleration braking tail from overshooting past zero into backward snap
-        if (prevV !== 0 && Math.sign(prevV) === -Math.sign(dv) && Math.sign(nextV) !== Math.sign(prevV)) {
-          if (Math.abs(prevV) > 0.02 || Math.abs(dv) > 0.01) {
-            this._brakeLockout[axis] = 0.09;
-            this._brakeSign[axis] = Math.sign(dv);
-          }
-          nextV = 0;
-        }
-
-        this.worldVelocity[axis] = Math.max(-5, Math.min(5, nextV));
-      };
-
-      integrateAxis('x', wlx);
-      integrateAxis('y', wly);
-      integrateAxis('z', wlz);
+      this._integrateWorldAxis('x', wlx, dt, isStationary, velDecay);
+      this._integrateWorldAxis('y', wly, dt, isStationary, velDecay);
+      this._integrateWorldAxis('z', wlz, dt, isStationary, velDecay);
     }
 
     // 4b. Smoothly recenter yaw toward 0 when user is interacting with both sides of the controller
@@ -487,18 +506,26 @@ export class OrientationFilter {
         const recenterAlpha = 1 - Math.exp(-dt / 0.55);
         const deltaYaw = -yawRad * recenterAlpha;
         const halfDelta = 0.5 * deltaYaw;
-        const qYaw = { w: Math.cos(halfDelta), x: 0, y: 0, z: Math.sin(halfDelta) };
-        this.quat = quatNormalize(quatMultiply(qYaw, this.quat));
+        const qYaw = this._qYawScratch;
+        qYaw.w = Math.cos(halfDelta);
+        qYaw.x = 0;
+        qYaw.y = 0;
+        qYaw.z = Math.sin(halfDelta);
+        const qTmp = quatMultiplyInto(this._qTmpScratch, qYaw, this.quat);
+        quatNormalizeInto(this.quat, qTmp.w, qTmp.x, qTmp.y, qTmp.z);
       }
     }
 
     // 5. Frame-rate-independent output SLERP smoothing
     if (this.smoothing <= 0.01) {
-      this.displayQuat = { ...this.quat };
+      this.displayQuat.w = this.quat.w;
+      this.displayQuat.x = this.quat.x;
+      this.displayQuat.y = this.quat.y;
+      this.displayQuat.z = this.quat.z;
     } else {
       const slerpTau = 0.01 + this.smoothing * 0.14;
       const slerpAlpha = 1 - Math.exp(-dt / slerpTau);
-      this.displayQuat = quatSlerp(this.displayQuat, this.quat, slerpAlpha);
+      quatSlerpInto(this.displayQuat, this.displayQuat, this.quat, slerpAlpha);
     }
 
     return this.displayQuat;
@@ -1740,15 +1767,16 @@ function parseHexColorNorm(hex) {
   return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
 }
 
-function mat4Perspective(fovyRad, aspect, near, far) {
+function mat4PerspectiveInto(out, fovyRad, aspect, near, far) {
   const f = 1.0 / Math.tan(fovyRad * 0.5);
   const nf = 1 / (near - far);
-  return new Float32Array([
-    f / aspect, 0, 0, 0,
-    0, f, 0, 0,
-    0, 0, (far + near) * nf, -1,
-    0, 0, 2 * far * near * nf, 0,
-  ]);
+  out.fill(0);
+  out[0] = f / aspect;
+  out[5] = f;
+  out[10] = (far + near) * nf;
+  out[11] = -1;
+  out[14] = 2 * far * near * nf;
+  return out;
 }
 
 function mat4LookAt(eye, target, up) {
@@ -1777,32 +1805,29 @@ function mat4LookAt(eye, target, up) {
   ]);
 }
 
-function mat4Multiply(a, b) {
-  const out = new Float32Array(16);
+function mat4MultiplyInto(out, a, b) {
   for (let c = 0; c < 4; c++) {
-    for (let r = 0; r < 4; r++) {
-      out[c * 4 + r] =
-        a[0 * 4 + r] * b[c * 4 + 0] +
-        a[1 * 4 + r] * b[c * 4 + 1] +
-        a[2 * 4 + r] * b[c * 4 + 2] +
-        a[3 * 4 + r] * b[c * 4 + 3];
-    }
+    const c4 = c * 4;
+    const b0 = b[c4], b1 = b[c4 + 1], b2 = b[c4 + 2], b3 = b[c4 + 3];
+    out[c4] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+    out[c4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+    out[c4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+    out[c4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
   }
   return out;
 }
 
-function quatToMat4(q) {
+function quatToMat4Into(out, q) {
   const { w, x, y, z } = q;
   const xx = x * x, yy = y * y, zz = z * z;
   const xy = x * y, xz = x * z, yz = y * z;
   const wx = w * x, wy = w * y, wz = w * z;
 
-  return new Float32Array([
-    1 - 2 * (yy + zz), 2 * (xy + wz), 2 * (xz - wy), 0,
-    2 * (xy - wz), 1 - 2 * (xx + zz), 2 * (yz + wx), 0,
-    2 * (xz + wy), 2 * (yz - wx), 1 - 2 * (xx + yy), 0,
-    0, 0, 0, 1,
-  ]);
+  out[0] = 1 - 2 * (yy + zz); out[1] = 2 * (xy + wz); out[2] = 2 * (xz - wy); out[3] = 0;
+  out[4] = 2 * (xy - wz); out[5] = 1 - 2 * (xx + zz); out[6] = 2 * (yz + wx); out[7] = 0;
+  out[8] = 2 * (xz + wy); out[9] = 2 * (yz - wx); out[10] = 1 - 2 * (xx + yy); out[11] = 0;
+  out[12] = 0; out[13] = 0; out[14] = 0; out[15] = 1;
+  return out;
 }
 
 const IDENTITY_MAT4 = new Float32Array([
@@ -1812,43 +1837,70 @@ const IDENTITY_MAT4 = new Float32Array([
   0, 0, 0, 1,
 ]);
 
-function mat4Translate(x, y, z) {
-  return new Float32Array([
-    1, 0, 0, 0,
-    0, 1, 0, 0,
-    0, 0, 1, 0,
-    x, y, z, 1,
-  ]);
+function mat4TranslateInto(out, x, y, z) {
+  out[0] = 1; out[1] = 0; out[2] = 0; out[3] = 0;
+  out[4] = 0; out[5] = 1; out[6] = 0; out[7] = 0;
+  out[8] = 0; out[9] = 0; out[10] = 1; out[11] = 0;
+  out[12] = x; out[13] = y; out[14] = z; out[15] = 1;
+  return out;
 }
 
-function mat4RotateX(rad) {
+function mat4RotateXInto(out, rad) {
   const c = Math.cos(rad), s = Math.sin(rad);
-  return new Float32Array([
-    1, 0, 0, 0,
-    0, c, s, 0,
-    0, -s, c, 0,
-    0, 0, 0, 1,
-  ]);
+  out[0] = 1; out[1] = 0; out[2] = 0; out[3] = 0;
+  out[4] = 0; out[5] = c; out[6] = s; out[7] = 0;
+  out[8] = 0; out[9] = -s; out[10] = c; out[11] = 0;
+  out[12] = 0; out[13] = 0; out[14] = 0; out[15] = 1;
+  return out;
 }
 
-function mat4RotateY(rad) {
+function mat4RotateYInto(out, rad) {
   const c = Math.cos(rad), s = Math.sin(rad);
-  return new Float32Array([
-    c, 0, -s, 0,
-    0, 1, 0, 0,
-    s, 0, c, 0,
-    0, 0, 0, 1,
-  ]);
+  out[0] = c; out[1] = 0; out[2] = -s; out[3] = 0;
+  out[4] = 0; out[5] = 1; out[6] = 0; out[7] = 0;
+  out[8] = s; out[9] = 0; out[10] = c; out[11] = 0;
+  out[12] = 0; out[13] = 0; out[14] = 0; out[15] = 1;
+  return out;
 }
 
-function mat4Scale(sx, sy, sz) {
-  return new Float32Array([
-    sx, 0, 0, 0,
-    0, sy, 0, 0,
-    0, 0, sz, 0,
-    0, 0, 0, 1,
-  ]);
+function mat4ScaleInto(out, sx, sy, sz) {
+  out[0] = sx; out[1] = 0; out[2] = 0; out[3] = 0;
+  out[4] = 0; out[5] = sy; out[6] = 0; out[7] = 0;
+  out[8] = 0; out[9] = 0; out[10] = sz; out[11] = 0;
+  out[12] = 0; out[13] = 0; out[14] = 0; out[15] = 1;
+  return out;
 }
+
+const AUDIO_WAVE_PALETTE = [
+  'rgba(56, 189, 248, 0.28)',
+  'rgba(56, 189, 248, 0.18)',
+  'rgba(125, 211, 252, 0.72)',
+  'rgba(56, 189, 248, 0.56)',
+];
+const HAPTIC_WAVE_PALETTE = [
+  'rgba(236, 72, 153, 0.28)',
+  'rgba(236, 72, 153, 0.18)',
+  'rgba(249, 168, 212, 0.72)',
+  'rgba(236, 72, 153, 0.56)',
+];
+const LIGHTBAR_OFF_COLOR = [0.06, 0.09, 0.16, 1.0];
+const PLAYER_LED_ON_COLOR = [0.95, 0.98, 1.0, 1.0];
+const PLAYER_LED_OFF_COLOR = [0.08, 0.11, 0.18, 1.0];
+const MUTE_PRESSED_COLOR = [0.22, 0.74, 0.97, 1.0];
+const MUTE_ON_COLOR = [0.96, 0.62, 0.04, 1.0];
+const MUTE_OFF_COLOR = [0.12, 0.16, 0.24, 1.0];
+const TOUCH_COLORS = [
+  [0.22, 0.78, 0.99, 1.0],
+  [0.95, 0.32, 0.65, 1.0],
+];
+const TOUCH_BOTH_COLOR = [0.80, 0.58, 1.0, 1.0];
+const WAVE_SOUND_COLOR = [0.22, 0.78, 0.98];
+const WAVE_HAPTIC_COLOR = [0.95, 0.34, 0.66];
+const HUD_GYRO_RING_RGB = [
+  [239, 68, 68],
+  [34, 197, 94],
+  [59, 130, 246],
+];
 
 function buildRingBuffer(halfWidth, segments = 40) {
   // Unit-radius annulus in XY plane (radius 1.0 +/- halfWidth)
@@ -1975,6 +2027,74 @@ export class DualSenseOrientationVisualizer {
     this.camPos = { x: 0, y: 2.18, z: 1.28 };
     this.camTarget = { x: 0, y: 0, z: 0 };
     this.viewMatrix = mat4LookAt(this.camPos, this.camTarget, { x: 0, y: 0, z: 1 });
+    // Precompute constant camera basis for 2D HUD projections
+    {
+      const fx = this.camTarget.x - this.camPos.x;
+      const fy = this.camTarget.y - this.camPos.y;
+      const fz = this.camTarget.z - this.camPos.z;
+      const fLen = Math.hypot(fx, fy, fz) || 1;
+      const fwd = { x: fx / fLen, y: fy / fLen, z: fz / fLen };
+      const rx = fwd.y, ry = -fwd.x, rz = 0;
+      const rLen = Math.hypot(rx, ry, rz) || 1;
+      const camRight = { x: rx / rLen, y: ry / rLen, z: rz / rLen };
+      const camUp = {
+        x: camRight.y * fwd.z - camRight.z * fwd.y,
+        y: camRight.z * fwd.x - camRight.x * fwd.z,
+        z: camRight.x * fwd.y - camRight.y * fwd.x,
+      };
+      this._camFwd = fwd;
+      this._camRight = camRight;
+      this._camUp = camUp;
+    }
+
+    // Pre-allocated scratch matrices & HUD buffers to avoid per-frame GC churn
+    this._projMat = new Float32Array(16);
+    this._projViewMat = new Float32Array(16);
+    this._cachedAspect = -1;
+    this._modelMat = new Float32Array(16);
+    this._partModelMat = new Float32Array(16);
+    this._mvpMat = new Float32Array(16);
+    this._tmpMatA = new Float32Array(16);
+    this._tmpMatB = new Float32Array(16);
+    this._tmpMatC = new Float32Array(16);
+    this._tmpMatD = new Float32Array(16);
+    this._padClickMat = new Float32Array(16);
+    this._lightbarScratch = [0, 0, 0, 1];
+    this._litTrisScratch = new Map();
+    this._hudVecScratch = { x: 0, y: 0, z: 0 };
+    this._hudProjScratch = { x: 0, y: 0, depth: 0 };
+    this._hudDots = Array.from({ length: 36 }, () => ({ x: 0, y: 0, depth: 0, size: 1, color: '' }));
+
+    // Cached layout & visibility state (updated via ResizeObserver / IntersectionObserver)
+    const initRect = this.canvas.getBoundingClientRect();
+    this._cssRect = { width: initRect.width, height: initRect.height };
+    this._inViewport = true;
+    this._resizeObserver = null;
+    this._intersectionObserver = null;
+    this._onVisibilityChange = () => this._syncRenderLoop();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this._onVisibilityChange);
+    }
+    if (typeof ResizeObserver !== 'undefined') {
+      this._resizeObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const r = entry.contentRect;
+          this._cssRect.width = r.width;
+          this._cssRect.height = r.height;
+        }
+        this._syncRenderLoop();
+      });
+      this._resizeObserver.observe(this.canvas);
+    }
+    if (typeof IntersectionObserver !== 'undefined') {
+      this._intersectionObserver = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          this._inViewport = entry.isIntersecting;
+        }
+        this._syncRenderLoop();
+      });
+      this._intersectionObserver.observe(this.canvas);
+    }
 
     this.inputState = {
       buttons: {},
@@ -2014,6 +2134,9 @@ export class DualSenseOrientationVisualizer {
     };
     this._bgScrollPhase = 0;
     this._bgColOffset = 0;
+    this._bgGridInfo = null;
+    this._triforceEasterEggEnabled = false;
+    this._sierpinskiTriangles = [];
     this._bgPending = {
       audioLeft: 0,
       audioRight: 0,
@@ -2093,6 +2216,11 @@ export class DualSenseOrientationVisualizer {
     gl.attachShader(prog, vs);
     gl.attachShader(prog, fs);
     gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      const info = gl.getProgramInfoLog(prog);
+      gl.deleteProgram(prog);
+      throw new Error(`WebGL program link failed: ${info}`);
+    }
     this.program = prog;
 
     this.loc = {
@@ -2108,6 +2236,11 @@ export class DualSenseOrientationVisualizer {
       uColorOverride: gl.getUniformLocation(prog, 'uColorOverride'),
       uAlpha: gl.getUniformLocation(prog, 'uAlpha'),
     };
+    gl.enableVertexAttribArray(this.loc.aPos);
+    gl.enableVertexAttribArray(this.loc.aNormal);
+    gl.enableVertexAttribArray(this.loc.aColor);
+    gl.enableVertexAttribArray(this.loc.aUnlit);
+    gl.enableVertexAttribArray(this.loc.aBary);
 
     const createBuf = (arr) => {
       const buf = gl.createBuffer();
@@ -2170,15 +2303,10 @@ export class DualSenseOrientationVisualizer {
     const gl = this.gl;
     const stride = 13 * 4;
     gl.bindBuffer(gl.ARRAY_BUFFER, bufObj.buf);
-    gl.enableVertexAttribArray(this.loc.aPos);
     gl.vertexAttribPointer(this.loc.aPos, 3, gl.FLOAT, false, stride, 0);
-    gl.enableVertexAttribArray(this.loc.aNormal);
     gl.vertexAttribPointer(this.loc.aNormal, 3, gl.FLOAT, false, stride, 3 * 4);
-    gl.enableVertexAttribArray(this.loc.aColor);
     gl.vertexAttribPointer(this.loc.aColor, 3, gl.FLOAT, false, stride, 6 * 4);
-    gl.enableVertexAttribArray(this.loc.aUnlit);
     gl.vertexAttribPointer(this.loc.aUnlit, 1, gl.FLOAT, false, stride, 9 * 4);
-    gl.enableVertexAttribArray(this.loc.aBary);
     gl.vertexAttribPointer(this.loc.aBary, 3, gl.FLOAT, false, stride, 10 * 4);
   }
 
@@ -2242,6 +2370,12 @@ export class DualSenseOrientationVisualizer {
 
   setConnected(connected) {
     this.isConnected = Boolean(connected);
+    if (!this._resizeObserver) {
+      const r = this.canvas.getBoundingClientRect();
+      this._cssRect.width = r.width;
+      this._cssRect.height = r.height;
+    }
+    this._syncRenderLoop();
   }
 
   setSmoothing(value) {
@@ -2297,6 +2431,9 @@ export class DualSenseOrientationVisualizer {
     };
     this._bgScrollPhase = 0;
     this._bgColOffset = 0;
+    this._bgGridInfo = null;
+    this._triforceEasterEggEnabled = false;
+    this._sierpinskiTriangles = [];
     this._bgPending = {
       audioLeft: 0,
       audioRight: 0,
@@ -2311,10 +2448,33 @@ export class DualSenseOrientationVisualizer {
     }
   }
 
+  _shouldRender() {
+    if (!this.isRunning) return false;
+    if (typeof document !== 'undefined' && document.hidden) return false;
+    if (!this._inViewport) return false;
+    return this._cssRect.width > 0 && this._cssRect.height > 0;
+  }
+
+  _syncRenderLoop() {
+    if (this._shouldRender()) {
+      if (this.rafId === null) {
+        this._lastFrameTime = null;
+        this.rafId = requestAnimationFrame(this._renderFrame);
+      }
+    } else if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+      this._lastFrameTime = null;
+    }
+  }
+
   start() {
     if (this.isRunning) return;
     this.isRunning = true;
-    this.rafId = requestAnimationFrame(this._renderFrame);
+    const r = this.canvas.getBoundingClientRect();
+    this._cssRect.width = r.width;
+    this._cssRect.height = r.height;
+    this._syncRenderLoop();
   }
 
   destroy() {
@@ -2323,18 +2483,28 @@ export class DualSenseOrientationVisualizer {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    if (this._resizeObserver) {
+      this._resizeObserver.disconnect();
+      this._resizeObserver = null;
+    }
+    if (this._intersectionObserver) {
+      this._intersectionObserver.disconnect();
+      this._intersectionObserver = null;
+    }
+    if (typeof document !== 'undefined' && this._onVisibilityChange) {
+      document.removeEventListener('visibilitychange', this._onVisibilityChange);
+    }
   }
 
   _renderFrame(now) {
-    if (!this.isRunning) return;
-
-    const dpr = window.devicePixelRatio || 1;
-    const rect = this.canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) {
-      this._lastFrameTime = now;
-      this.rafId = requestAnimationFrame(this._renderFrame);
+    this.rafId = null;
+    if (!this._shouldRender()) {
+      this._lastFrameTime = null;
       return;
     }
+
+    const dpr = window.devicePixelRatio || 1;
+    const rect = this._cssRect;
     const perfOn = Boolean(this.perfHud && this.perfHud.enabled);
     const frameStart = perfOn ? performance.now() : 0;
     const width = Math.max(1, Math.floor(rect.width * dpr));
@@ -2355,8 +2525,12 @@ export class DualSenseOrientationVisualizer {
     gl.useProgram(this.program);
 
     const aspect = width / height;
-    const proj = mat4Perspective(44 * DEG_TO_RAD, aspect, 0.1, 20.0);
-    const projView = mat4Multiply(proj, this.viewMatrix);
+    if (aspect !== this._cachedAspect) {
+      this._cachedAspect = aspect;
+      mat4PerspectiveInto(this._projMat, 44 * DEG_TO_RAD, aspect, 0.1, 20.0);
+      mat4MultiplyInto(this._projViewMat, this._projMat, this.viewMatrix);
+    }
+    const projView = this._projViewMat;
 
     gl.uniformMatrix4fv(this.loc.uProjView, false, projView);
     gl.uniform3f(this.loc.uLightDir, 0.35, 0.55, 0.76);
@@ -2368,11 +2542,12 @@ export class DualSenseOrientationVisualizer {
 
     const q = this.filter.displayQuat;
     const ha = this.filter.hapticAccel;
-    const clampVib = (v) => Math.max(-0.08, Math.min(0.08, v * 0.06));
-    const modelMat = mat4Multiply(
-      quatToMat4(q),
-      mat4Translate(clampVib(ha.x), clampVib(ha.y), clampVib(ha.z))
-    );
+    const vxVib = Math.max(-0.08, Math.min(0.08, ha.x * 0.06));
+    const vyVib = Math.max(-0.08, Math.min(0.08, ha.y * 0.06));
+    const vzVib = Math.max(-0.08, Math.min(0.08, ha.z * 0.06));
+    quatToMat4Into(this._tmpMatA, q);
+    mat4TranslateInto(this._tmpMatB, vxVib, vyVib, vzVib);
+    const modelMat = mat4MultiplyInto(this._modelMat, this._tmpMatA, this._tmpMatB);
     const vibDecay = Math.exp(-dtSec / 0.035);
     ha.x *= vibDecay;
     ha.y *= vibDecay;
@@ -2397,7 +2572,7 @@ export class DualSenseOrientationVisualizer {
       gl.uniformMatrix4fv(
         this.loc.uModel,
         false,
-        mat4Translate(this._dotOffset.x, this._dotOffset.y, this._dotOffset.z)
+        mat4TranslateInto(this._tmpMatA, this._dotOffset.x, this._dotOffset.y, this._dotOffset.z)
       );
       gl.uniform4f(this.loc.uColorOverride, 0.52, 0.55, 0.62, 1.0);
       this._bindBuffer(this._dotGridBuf);
@@ -2418,7 +2593,7 @@ export class DualSenseOrientationVisualizer {
       gl.uniformMatrix4fv(
         this.loc.uModel,
         false,
-        localMat === IDENTITY_MAT4 ? modelMat : mat4Multiply(modelMat, localMat)
+        localMat === IDENTITY_MAT4 ? modelMat : mat4MultiplyInto(this._partModelMat, modelMat, localMat)
       );
       this._bindBuffer(buf);
       gl.drawArrays(gl.TRIANGLES, 0, buf.count);
@@ -2433,29 +2608,36 @@ export class DualSenseOrientationVisualizer {
     // LEDs: Touchpad RGB Lightbar, 5 Player Indicator LEDs, Mute LED
     const [lr, lg, lb] = lights.rgb;
     const ledLit = lr > 2 || lg > 2 || lb > 2;
-    const lightbarOverride = ledLit ? [lr / 255, lg / 255, lb / 255, 1.0] : [0.06, 0.09, 0.16, 1.0];
+    let lightbarOverride = LIGHTBAR_OFF_COLOR;
+    if (ledLit) {
+      this._lightbarScratch[0] = lr / 255;
+      this._lightbarScratch[1] = lg / 255;
+      this._lightbarScratch[2] = lb / 255;
+      this._lightbarScratch[3] = 1.0;
+      lightbarOverride = this._lightbarScratch;
+    }
     drawPart('lightbarL', IDENTITY_MAT4, 0, lightbarOverride);
     drawPart('lightbarR', IDENTITY_MAT4, 0, lightbarOverride);
 
-    const padClickMat = btns.buttonPad ? mat4Translate(0, 0, -0.014) : IDENTITY_MAT4;
+    const padClickMat = btns.buttonPad ? mat4TranslateInto(this._padClickMat, 0, 0, -0.014) : IDENTITY_MAT4;
     for (let i = 0; i < 5; i++) {
       const on = Boolean(lights.playerLights[i]);
-      drawPart(`playerLed${i}`, padClickMat, 0, on ? [0.95, 0.98, 1.0, 1.0] : [0.08, 0.11, 0.18, 1.0]);
+      drawPart(`playerLed${i}`, padClickMat, 0, on ? PLAYER_LED_ON_COLOR : PLAYER_LED_OFF_COLOR);
     }
 
     const muteOn = Boolean(lights.muteLight);
     const mutePressed = Boolean(btns.buttonMute);
-    const muteMat = mutePressed ? mat4Translate(0, 0, -0.006) : IDENTITY_MAT4;
+    const muteMat = mutePressed ? mat4TranslateInto(this._tmpMatA, 0, 0, -0.006) : IDENTITY_MAT4;
     const muteOverride = mutePressed
-      ? [0.22, 0.74, 0.97, 1.0]
+      ? MUTE_PRESSED_COLOR
       : muteOn
-        ? [0.96, 0.62, 0.04, 1.0]
-        : [0.12, 0.16, 0.24, 1.0];
+        ? MUTE_ON_COLOR
+        : MUTE_OFF_COLOR;
     drawPart('muteLed', muteMat, 0, muteOverride);
 
     // Top-surface digital buttons (depress along -Z & highlight when pressed)
     const drawBtn = (key, pressed, dz = -0.018, dy = 0) => {
-      const mat = pressed ? mat4Translate(0, dy, dz) : IDENTITY_MAT4;
+      const mat = pressed ? mat4TranslateInto(this._tmpMatA, 0, dy, dz) : IDENTITY_MAT4;
       drawPart(key, mat, pressed ? 1.0 : 0.0);
     };
 
@@ -2477,10 +2659,11 @@ export class DualSenseOrientationVisualizer {
     const tiltAngle = 0.09;
     const dpadRotX = ((dUp ? 1 : 0) - (dDown ? 1 : 0)) * tiltAngle;
     const dpadRotY = ((dLeft ? 1 : 0) - (dRight ? 1 : 0)) * tiltAngle;
-    const dpadMat = mat4Multiply(
-      mat4Translate(0.62, -0.06, 0.178 - (anyDpad ? 0.002 : 0)),
-      mat4Multiply(mat4RotateY(dpadRotY), mat4RotateX(dpadRotX))
-    );
+    mat4RotateYInto(this._tmpMatA, dpadRotY);
+    mat4RotateXInto(this._tmpMatB, dpadRotX);
+    mat4MultiplyInto(this._tmpMatC, this._tmpMatA, this._tmpMatB);
+    mat4TranslateInto(this._tmpMatA, 0.62, -0.06, 0.178 - (anyDpad ? 0.002 : 0));
+    const dpadMat = mat4MultiplyInto(this._tmpMatD, this._tmpMatA, this._tmpMatC);
     drawPart('dpadCenter', dpadMat, anyDpad ? 0.3 : 0.0);
     drawPart('dpadUp', dpadMat, dUp ? 1.0 : 0.0);
     drawPart('dpadDown', dpadMat, dDown ? 1.0 : 0.0);
@@ -2494,24 +2677,22 @@ export class DualSenseOrientationVisualizer {
     // Analog Triggers L2 / R2 (pivot inward proportionally to 0..255)
     const l2Pull = Math.max(0, Math.min(1, (axes.triggerLeft || 0) / 255));
     const r2Pull = Math.max(0, Math.min(1, (axes.triggerRight || 0) / 255));
-    drawPart(
-      'l2',
-      mat4Multiply(mat4Translate(0.58, -0.40, -0.01), mat4RotateX(0.35 + l2Pull * 0.65)),
-      l2Pull * 0.7
-    );
-    drawPart(
-      'r2',
-      mat4Multiply(mat4Translate(-0.58, -0.40, -0.01), mat4RotateX(0.35 + r2Pull * 0.65)),
-      r2Pull * 0.7
-    );
+    mat4TranslateInto(this._tmpMatA, 0.58, -0.40, -0.01);
+    mat4RotateXInto(this._tmpMatB, 0.35 + l2Pull * 0.65);
+    drawPart('l2', mat4MultiplyInto(this._tmpMatC, this._tmpMatA, this._tmpMatB), l2Pull * 0.7);
+    mat4TranslateInto(this._tmpMatA, -0.58, -0.40, -0.01);
+    mat4RotateXInto(this._tmpMatB, 0.35 + r2Pull * 0.65);
+    drawPart('r2', mat4MultiplyInto(this._tmpMatC, this._tmpMatA, this._tmpMatB), r2Pull * 0.7);
 
     // Analog Thumbsticks + L3 / R3 click
     const drawStick = (key, sx, rawX, rawY, clicked) => {
       const nx = ((rawX ?? 128) - 128) / 128;
       const ny = ((rawY ?? 128) - 128) / 128;
-      const tiltMat = mat4Multiply(mat4RotateY(-nx * 0.36), mat4RotateX(-ny * 0.36));
-      const baseMat = mat4Translate(sx, 0.18, 0.155 - (clicked ? 0.022 : 0));
-      drawPart(key, mat4Multiply(baseMat, tiltMat), clicked ? 0.8 : 0.0);
+      mat4RotateYInto(this._tmpMatA, -nx * 0.36);
+      mat4RotateXInto(this._tmpMatB, -ny * 0.36);
+      mat4MultiplyInto(this._tmpMatC, this._tmpMatA, this._tmpMatB);
+      mat4TranslateInto(this._tmpMatA, sx, 0.18, 0.155 - (clicked ? 0.022 : 0));
+      drawPart(key, mat4MultiplyInto(this._tmpMatD, this._tmpMatA, this._tmpMatC), clicked ? 0.8 : 0.0);
     };
     drawStick('lStick', 0.30, axes.leftStickX, axes.leftStickY, Boolean(btns.buttonL3));
     drawStick('rStick', -0.30, axes.rightStickX, axes.rightStickY, Boolean(btns.buttonR3));
@@ -2519,11 +2700,8 @@ export class DualSenseOrientationVisualizer {
     // Touchpad multi-touch contacts (1920 x 1080): illuminate the exact/nearest triangle on the touchpad
     const touches = this.inputState.touches || [];
     if (this.touchpadTris && this.touchpadTris.length > 0) {
-      const litTris = new Map();
-      const touchColors = [
-        [0.22, 0.78, 0.99, 1.0], // touch 0: electric cyan
-        [0.95, 0.32, 0.65, 1.0], // touch 1: hot pink
-      ];
+      const litTris = this._litTrisScratch;
+      litTris.clear();
       for (let i = 0; i < Math.min(2, touches.length); i++) {
         const t = touches[i];
         if (!t || !t.active) continue;
@@ -2554,15 +2732,15 @@ export class DualSenseOrientationVisualizer {
         }
         if (chosen) {
           if (litTris.has(chosen)) {
-            litTris.set(chosen, [0.80, 0.58, 1.0, 1.0]); // both touches on same tile: bright violet
+            litTris.set(chosen, TOUCH_BOTH_COLOR); // both touches on same tile: bright violet
           } else {
-            litTris.set(chosen, touchColors[i]);
+            litTris.set(chosen, TOUCH_COLORS[i]);
           }
         }
       }
 
       if (litTris.size > 0) {
-        const touchMat = padClickMat === IDENTITY_MAT4 ? modelMat : mat4Multiply(modelMat, padClickMat);
+        const touchMat = padClickMat === IDENTITY_MAT4 ? modelMat : mat4MultiplyInto(this._partModelMat, modelMat, padClickMat);
         gl.uniformMatrix4fv(this.loc.uModel, false, touchMat);
         gl.uniform1f(this.loc.uHighlight, 0.0);
         for (const [tri, col] of litTris.entries()) {
@@ -2582,20 +2760,14 @@ export class DualSenseOrientationVisualizer {
     // 3. 2D screen-space concentric sound & haptic vibration waves (always on top)
     const fb = this.feedbackState;
     if (fb.soundLevel > 0.02 || fb.hapticLeft > 0.02 || fb.hapticRight > 0.02) {
-      const mvp = mat4Multiply(projView, modelMat);
-      const projectToNdc = (cx, cy, cz) => {
-        const w = mvp[3] * cx + mvp[7] * cy + mvp[11] * cz + mvp[15];
-        if (w <= 0.1) return null;
-        return {
-          x: (mvp[0] * cx + mvp[4] * cy + mvp[8] * cz + mvp[12]) / w,
-          y: (mvp[1] * cx + mvp[5] * cy + mvp[9] * cz + mvp[13]) / w,
-        };
-      };
+      const mvp = mat4MultiplyInto(this._mvpMat, projView, modelMat);
 
       const drawWaves2D = (cx, cy, cz, intensity, color, maxRadiusNdc, speed, minTier = 'thin') => {
         if (intensity <= 0.02) return;
-        const center = projectToNdc(cx, cy, cz);
-        if (!center) return;
+        const wNdc = mvp[3] * cx + mvp[7] * cy + mvp[11] * cz + mvp[15];
+        if (wNdc <= 0.1) return;
+        const ndcX = (mvp[0] * cx + mvp[4] * cy + mvp[8] * cz + mvp[12]) / wNdc;
+        const ndcY = (mvp[1] * cx + mvp[5] * cy + mvp[9] * cz + mvp[13]) / wNdc;
 
         const tier = intensity > 0.66 ? 'bold' : intensity > 0.33 ? 'med' : minTier;
         const ringBuf = this.ringBufs[tier];
@@ -2607,10 +2779,9 @@ export class DualSenseOrientationVisualizer {
           const phase = ((now * 0.001 * speed) + i / 3) % 1.0;
           const radius = 0.025 + phase * maxRadiusNdc;
           const alpha = Math.min(1.0, (1.0 - phase) * (0.65 + 0.35 * Math.min(1, intensity)));
-          const mat = mat4Multiply(
-            mat4Translate(center.x, center.y, 0),
-            mat4Scale(radius / aspect, radius, 1)
-          );
+          mat4TranslateInto(this._tmpMatA, ndcX, ndcY, 0);
+          mat4ScaleInto(this._tmpMatB, radius / aspect, radius, 1);
+          const mat = mat4MultiplyInto(this._tmpMatC, this._tmpMatA, this._tmpMatB);
           gl.uniformMatrix4fv(this.loc.uModel, false, mat);
           gl.uniform1f(this.loc.uAlpha, alpha);
           gl.drawArrays(gl.TRIANGLES, 0, ringBuf.count);
@@ -2626,15 +2797,15 @@ export class DualSenseOrientationVisualizer {
       // Sound waves: controller speaker OR end of 3.5mm headset jack (DullShark cyan)
       if (fb.soundLevel > 0.02) {
         if (fb.audioTarget === 'headset') {
-          drawWaves2D(0, 0.63, 0.02, fb.soundLevel, [0.22, 0.78, 0.98], 0.16, 1.35, 'thin');
+          drawWaves2D(0, 0.63, 0.02, fb.soundLevel, WAVE_SOUND_COLOR, 0.16, 1.35, 'thin');
         } else {
-          drawWaves2D(0, 0.11, 0.19, fb.soundLevel, [0.22, 0.78, 0.98], 0.20, 1.35, 'thin');
+          drawWaves2D(0, 0.11, 0.19, fb.soundLevel, WAVE_SOUND_COLOR, 0.20, 1.35, 'thin');
         }
       }
 
       // Handle vibration waves (DullShark hot pink)
-      drawWaves2D(0.78, 0.44, -0.16, fb.hapticLeft, [0.95, 0.34, 0.66], 0.22, 1.6);
-      drawWaves2D(-0.78, 0.44, -0.16, fb.hapticRight, [0.95, 0.34, 0.66], 0.22, 1.6);
+      drawWaves2D(0.78, 0.44, -0.16, fb.hapticLeft, WAVE_HAPTIC_COLOR, 0.22, 1.6);
+      drawWaves2D(-0.78, 0.44, -0.16, fb.hapticRight, WAVE_HAPTIC_COLOR, 0.22, 1.6);
 
       gl.depthMask(true);
       gl.disable(gl.BLEND);
@@ -2707,6 +2878,266 @@ export class DualSenseOrientationVisualizer {
     if (this._bgScrollPhase >= 1) {
       this._bgScrollPhase %= 1;
     }
+    this._pruneOffscreenSierpinski();
+  }
+
+  setTriforceEasterEggEnabled(enabled) {
+    this._triforceEasterEggEnabled = Boolean(enabled);
+    if (!this._triforceEasterEggEnabled) {
+      this._sierpinskiTriangles = [];
+    }
+  }
+
+  _pruneOffscreenSierpinski() {
+    if (this._sierpinskiTriangles.length === 0) return;
+    const maxCol = this._bgGridInfo ? this._bgGridInfo.maxCol : 120;
+    const colOffset = this._bgColOffset;
+    this._sierpinskiTriangles = this._sierpinskiTriangles.filter((t) => {
+      const jApex = colOffset - t.colApex;
+      return jApex - t.rootSize <= maxCol;
+    });
+  }
+
+  _sierpinskiOverlaps(side, colApex, gRowApex, rootSize) {
+    const h1 = rootSize - 1;
+    for (let i = 0; i < this._sierpinskiTriangles.length; i++) {
+      const other = this._sierpinskiTriangles[i];
+      if (other.side !== side) continue;
+      const h2 = other.rootSize - 1;
+      const rMin = Math.max(gRowApex - h1, other.gRowApex - h2);
+      const rMax = Math.min(gRowApex, other.gRowApex);
+      if (rMin <= rMax && Math.abs(colApex - other.colApex) <= (gRowApex - rMin) + (other.gRowApex - rMin)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _isUnifiedCellFilled(audioBuf, hapticBuf, col, gRow, grid) {
+    const { maxAmp, rowH, numRows, maxCol } = grid;
+    const j = this._bgColOffset - col;
+    if (j < 1 || j > maxCol) return false;
+    let buf;
+    let r;
+    if (gRow >= 0) {
+      if (gRow >= numRows) return false;
+      buf = audioBuf;
+      r = gRow;
+    } else {
+      r = -1 - gRow;
+      if (r >= numRows) return false;
+      buf = hapticBuf;
+    }
+    const ampPx = buf[j] * maxAmp;
+    if (ampPx <= 1.2) return false;
+    const pointOutward = ((r + col) & 1) === 0;
+    const distY = (r + (pointOutward ? 1 / 3 : 2 / 3)) * rowH;
+    return distY <= ampPx;
+  }
+
+  _fitsSierpinski(audioBuf, hapticBuf, side, colApex, gRowApex, rootSize, grid) {
+    const { numRows } = grid;
+    const hSpan = rootSize - 1;
+    if (gRowApex < -numRows + hSpan || gRowApex >= numRows) return false;
+    if (((gRowApex + colApex) & 1) !== 0) return false;
+    if (this._sierpinskiOverlaps(side, colApex, gRowApex, rootSize)) return false;
+
+    for (let k = 0; k < rootSize; k++) {
+      const gRow = gRowApex - k;
+      for (let dc = -k; dc <= k; dc++) {
+        if (!this._isUnifiedCellFilled(audioBuf, hapticBuf, colApex + dc, gRow, grid)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  _findSierpinskiCandidateForSide(side, audioBuf, hapticBuf, grid, rootSize) {
+    const { halfH, halfW, numRows, maxCol } = grid;
+    if (numRows < 1 || maxCol < rootSize * 2 + 2) return null;
+
+    const colOffset = this._bgColOffset;
+    // Keep triangles clear of the centered 3D controller AND stagger spawn distances by size so
+    // bigger Triforces get first dibs as waves scroll out (outer edge aligned at clear + 16 for
+    // size-27 & size-9; size-3 waits farther out so small ones never steal room from big ones).
+    const controllerClearCols = Math.ceil((halfH * 1.04) / Math.max(1, halfW));
+    const maxJ = maxCol - rootSize;
+    const baseClearJ = Math.max(rootSize, controllerClearCols + rootSize);
+    let minJ;
+    if (rootSize >= 8) {
+      minJ = baseClearJ; // inner edge at clear, outer edge at clear + 16
+    } else if (rootSize === 4) {
+      minJ = Math.max(baseClearJ, controllerClearCols + 12); // outer edge at clear + 16
+    } else {
+      const preferredSmallJ = controllerClearCols + 18; // strictly past the big-Triforce zone
+      minJ = maxJ >= preferredSmallJ ? preferredSmallJ : baseClearJ;
+    }
+    if (minJ > maxJ) return null;
+
+    // Order global apex rows radiating outward from the center-spanning band across midline cy
+    const hSpan = rootSize - 1;
+    const minApex = -numRows + hSpan;
+    const maxApex = numRows - 1;
+    if (minApex > maxApex) return null;
+    const centerTarget = rootSize * 0.5 - 0.4;
+    const rowOrder = [];
+    for (let g = minApex; g <= maxApex; g++) rowOrder.push(g);
+    rowOrder.sort((a, b) => Math.abs(a - centerTarget) - Math.abs(b - centerTarget));
+
+    for (let jApex = minJ; jApex <= maxJ; jApex++) {
+      const colApex = colOffset - jApex;
+      for (let idx = 0; idx < rowOrder.length; idx++) {
+        const gRowApex = rowOrder[idx];
+        if (((gRowApex + colApex) & 1) !== 0) continue;
+        if (this._fitsSierpinski(audioBuf, hapticBuf, side, colApex, gRowApex, rootSize, grid)) {
+          return { side, colApex, gRowApex, rootSize };
+        }
+      }
+    }
+    return null;
+  }
+
+  handleBeatTick(nowMs = performance.now(), isDownbeat = false) {
+    if (!this._triforceEasterEggEnabled || !this._bgGridInfo) return;
+    this._pruneOffscreenSierpinski();
+
+    // Independently for each side: subdivide ONE largest remaining sub-triangle (s > 1) per beat
+    // until all parts reach unit size (s = 1). Only spawn a new gold triangle if none on that side
+    // can still be transformed; size-27 and size-9 only spawn on a 1-beat (downbeat).
+    const sides = [
+      { side: -1, audioBuf: this.intensityBuffers.audioLeft, hapticBuf: this.intensityBuffers.hapticLeft },
+      { side: 1, audioBuf: this.intensityBuffers.audioRight, hapticBuf: this.intensityBuffers.hapticRight },
+    ];
+    for (let i = 0; i < sides.length; i++) {
+      const { side, audioBuf, hapticBuf } = sides[i];
+      let transformed = false;
+      for (let j = 0; j < this._sierpinskiTriangles.length; j++) {
+        const tri = this._sierpinskiTriangles[j];
+        if (tri.side !== side) continue;
+        let bestIdx = -1;
+        let bestSize = 1;
+        for (let p = 0; p < tri.parts.length; p++) {
+          if (tri.parts[p].s > bestSize) {
+            bestSize = tri.parts[p].s;
+            bestIdx = p;
+          }
+        }
+        if (bestIdx >= 0) {
+          const part = tri.parts[bestIdx];
+          const h = part.s >> 1;
+          // Replace this single sub-triangle with its 3 Triforce children (top, inner-bottom, outer-bottom)
+          tri.parts.splice(
+            bestIdx,
+            1,
+            { col: part.col, gRow: part.gRow, s: h, flashMs: nowMs },
+            { col: part.col + h, gRow: part.gRow - h, s: h, flashMs: nowMs },
+            { col: part.col - h, gRow: part.gRow - h, s: h, flashMs: nowMs }
+          );
+          transformed = true;
+          break;
+        }
+      }
+      if (transformed) continue;
+
+      const match = isDownbeat
+        ? (
+            this._findSierpinskiCandidateForSide(side, audioBuf, hapticBuf, this._bgGridInfo, 8) ||
+            this._findSierpinskiCandidateForSide(side, audioBuf, hapticBuf, this._bgGridInfo, 4) ||
+            this._findSierpinskiCandidateForSide(side, audioBuf, hapticBuf, this._bgGridInfo, 2)
+          )
+        : this._findSierpinskiCandidateForSide(side, audioBuf, hapticBuf, this._bgGridInfo, 2);
+      if (match) {
+        const h = match.rootSize >> 1;
+        this._sierpinskiTriangles.push({
+          side: match.side,
+          colApex: match.colApex,
+          gRowApex: match.gRowApex,
+          rootSize: match.rootSize,
+          // Spawn already triforced into 3 children (so size-9 completes in an exact 4-beat measure:
+          // Beat 1: big triforce, Beats 2/3/4: small, small, small)
+          parts: [
+            { col: match.colApex, gRow: match.gRowApex, s: h, flashMs: nowMs },
+            { col: match.colApex + h, gRow: match.gRowApex - h, s: h, flashMs: nowMs },
+            { col: match.colApex - h, gRow: match.gRowApex - h, s: h, flashMs: nowMs },
+          ],
+          shimmerSeed: Math.random() * Math.PI * 2,
+        });
+      }
+    }
+  }
+
+  _drawSierpinskiGoldTriangles(ctx, dirX, clipX, clipW, cx, cy, halfW, rowH, phase, colOffset, unitShrink, nowMs) {
+    if (!this._triforceEasterEggEnabled || this._sierpinskiTriangles.length === 0) return;
+
+    const clipRight = clipX + clipW;
+    ctx.save();
+    for (let i = 0; i < this._sierpinskiTriangles.length; i++) {
+      const t = this._sierpinskiTriangles[i];
+      if (t.side !== dirX) continue;
+
+      const parts = t.parts;
+      for (let k = 0; k < parts.length; k++) {
+        const { col, gRow, s, flashMs } = parts[k];
+        const j = colOffset - col;
+        const xApex = cx + dirX * (j - 1 + phase) * halfW;
+        const xBaseL = xApex - s * halfW;
+        const xBaseR = xApex + s * halfW;
+        const glowPad = s >= 8 ? 30 : 22;
+        if (xBaseR + glowPad < clipX || xBaseL - glowPad > clipRight) continue;
+
+        const flash = Math.exp(-Math.max(0, nowMs - flashMs) / 240);
+        const yApex = cy - (gRow + 1) * rowH;
+        const yBase = cy - (gRow + 1 - s) * rowH;
+
+        const triShrink = s === 1 ? unitShrink : (s === 2 ? 0.92 : (s === 4 ? 0.955 : 0.975));
+        const tcx = (xBaseL + xBaseR + xApex) / 3;
+        const tcy = (yBase + yBase + yApex) / 3;
+        const p0x = tcx + (xBaseL - tcx) * triShrink;
+        const p0y = tcy + (yBase - tcy) * triShrink;
+        const p1x = tcx + (xBaseR - tcx) * triShrink;
+        const p1y = tcy + (yBase - tcy) * triShrink;
+        const p2x = tcx + (xApex - tcx) * triShrink;
+        const p2y = tcy + (yApex - tcy) * triShrink;
+
+        // Traveling crystalline gold shimmer + beat subdivision gleam on the newly split triangle
+        const wave = 0.5 + 0.5 * Math.sin(nowMs * 0.0062 + col * 0.55 + gRow * 0.8 + t.shimmerSeed);
+        const glint = Math.pow(0.5 + 0.5 * Math.sin(nowMs * 0.0105 - col * 0.38 + k * 1.1 + t.shimmerSeed * 1.7), 3);
+        const shimmer = Math.min(1, 0.32 * wave + 0.48 * glint + 0.65 * flash);
+
+        const grad = ctx.createLinearGradient(xBaseL, yApex, xBaseR, yBase);
+        const hiR = 255;
+        const hiG = Math.round(234 + 21 * shimmer);
+        const hiB = Math.round(128 + 96 * shimmer);
+        const midR = 255;
+        const midG = Math.round(198 + 30 * shimmer);
+        const midB = Math.round(46 + 64 * shimmer);
+        const loR = Math.round(212 + 26 * shimmer);
+        const loG = Math.round(142 + 34 * shimmer);
+        const loB = Math.round(14 + 30 * shimmer);
+        grad.addColorStop(0, `rgba(${hiR}, ${hiG}, ${hiB}, 0.97)`);
+        grad.addColorStop(0.52, `rgba(${midR}, ${midG}, ${midB}, 0.94)`);
+        grad.addColorStop(1, `rgba(${loR}, ${loG}, ${loB}, 0.92)`);
+
+        ctx.shadowColor = `rgba(255, 212, 64, ${(0.58 + 0.36 * shimmer).toFixed(3)})`;
+        ctx.shadowBlur = (s >= 8 ? 20 : s === 4 ? 15 : s === 2 ? 11 : 7.5) + shimmer * 7;
+
+        ctx.beginPath();
+        ctx.moveTo(p0x, p0y);
+        ctx.lineTo(p1x, p1y);
+        ctx.lineTo(p2x, p2y);
+        ctx.closePath();
+        ctx.fillStyle = grad;
+        ctx.fill();
+
+        // Subtle shimmering specular rim (only gently accented on beat gleams)
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = `rgba(255, 248, 200, ${(0.28 + 0.38 * shimmer).toFixed(3)})`;
+        ctx.lineWidth = s >= 8 ? 1.15 : (s === 4 ? 0.9 : (s === 2 ? 0.7 : 0.45));
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
   }
 
   _renderBackground(rect, dpr) {
@@ -2722,9 +3153,11 @@ export class DualSenseOrientationVisualizer {
 
     const ctx = this.bgCtx;
     ctx.save();
-    ctx.scale(dpr, dpr);
+    // Fill full device-pixel backing store before DPR transform to prevent 1px fractional-DPR edge strips
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = '#0c0e18';
-    ctx.fillRect(0, 0, w, h);
+    ctx.fillRect(0, 0, pw, ph);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const cx = w * 0.5;
     const cy = h * 0.5;
@@ -2737,22 +3170,12 @@ export class DualSenseOrientationVisualizer {
     const halfW = rowH / Math.sqrt(3);
     const numRows = Math.ceil(halfH / rowH);
     const maxCol = Math.min(this.intensityBuffers.audioLeft.length - 1, Math.ceil(cx / halfW) + 2);
-    const shrink = 0.87;
+    this._bgGridInfo = { halfH, maxAmp, rowH, halfW, numRows, maxCol };
+    // Consistent ~0.88px Euclidean gap between adjacent tessellated triangles across the UI
+    const shrink = Math.max(0.84, Math.min(0.91, 1 - (1.5 * 0.88) / rowH));
     const phase = this._bgScrollPhase;
     const colOffset = this._bgColOffset;
-
-    const audioPalette = [
-      'rgba(56, 189, 248, 0.28)',
-      'rgba(56, 189, 248, 0.18)',
-      'rgba(125, 211, 252, 0.72)',
-      'rgba(56, 189, 248, 0.56)',
-    ];
-    const hapticPalette = [
-      'rgba(236, 72, 153, 0.28)',
-      'rgba(236, 72, 153, 0.18)',
-      'rgba(249, 168, 212, 0.72)',
-      'rgba(236, 72, 153, 0.56)',
-    ];
+    const nowMs = performance.now();
 
     const drawSide = (dirX, clipX, clipW, audioBuf, hapticBuf) => {
       ctx.save();
@@ -2760,8 +3183,10 @@ export class DualSenseOrientationVisualizer {
       ctx.rect(clipX, 0, clipW, h);
       ctx.clip();
 
+      const hasGold = this._triforceEasterEggEnabled && this._sierpinskiTriangles.length > 0;
+
       const drawWave = (buf, dirY, palette) => {
-        const buckets = [new Path2D(), new Path2D(), new Path2D(), new Path2D()];
+        let b0 = null, b1 = null, b2 = null, b3 = null;
 
         for (let j = 0; j <= maxCol; j++) {
           const ampPx = buf[j] * maxAmp;
@@ -2777,6 +3202,22 @@ export class DualSenseOrientationVisualizer {
             const pointOutward = ((r + colId) & 1) === 0;
             const distY = (r + (pointOutward ? 1 / 3 : 2 / 3)) * rowH;
             if (distY > ampPx) break;
+
+            // Clear underlying cells inside active golden Triforce footprints (including across midline cy)
+            if (hasGold) {
+              const gRow = dirY < 0 ? r : -(r + 1);
+              let masked = false;
+              for (let m = 0; m < this._sierpinskiTriangles.length; m++) {
+                const gm = this._sierpinskiTriangles[m];
+                if (gm.side !== dirX) continue;
+                const hSpan = gm.rootSize - 1;
+                if (gRow <= gm.gRowApex && gRow >= gm.gRowApex - hSpan && Math.abs(colId - gm.colApex) <= (gm.gRowApex - gRow)) {
+                  masked = true;
+                  break;
+                }
+              }
+              if (masked) continue;
+            }
 
             const yNear = cy + dirY * r * rowH;
             const yFar = cy + dirY * (r + 1) * rowH;
@@ -2796,7 +3237,11 @@ export class DualSenseOrientationVisualizer {
             const tcy = (p0y + p1y + p2y) / 3;
             const isCrest = (ampPx - distY) < rowH * 0.92;
             const bucketIdx = (isCrest ? 2 : 0) + (pointOutward ? 0 : 1);
-            const path = buckets[bucketIdx];
+            let path;
+            if (bucketIdx === 0) path = b0 || (b0 = new Path2D());
+            else if (bucketIdx === 1) path = b1 || (b1 = new Path2D());
+            else if (bucketIdx === 2) path = b2 || (b2 = new Path2D());
+            else path = b3 || (b3 = new Path2D());
             path.moveTo(tcx + (p0x - tcx) * shrink, tcy + (p0y - tcy) * shrink);
             path.lineTo(tcx + (p1x - tcx) * shrink, tcy + (p1y - tcy) * shrink);
             path.lineTo(tcx + (p2x - tcx) * shrink, tcy + (p2y - tcy) * shrink);
@@ -2804,29 +3249,22 @@ export class DualSenseOrientationVisualizer {
           }
         }
 
-        for (let b = 0; b < 4; b++) {
-          ctx.fillStyle = palette[b];
-          ctx.fill(buckets[b]);
-        }
+        if (b0) { ctx.fillStyle = palette[0]; ctx.fill(b0); }
+        if (b1) { ctx.fillStyle = palette[1]; ctx.fill(b1); }
+        if (b2) { ctx.fillStyle = palette[2]; ctx.fill(b2); }
+        if (b3) { ctx.fillStyle = palette[3]; ctx.fill(b3); }
       };
 
       // Audio in top half (cyan upward), Haptics in bottom half (pink downward)
-      drawWave(audioBuf, -1, audioPalette);
-      drawWave(hapticBuf, 1, hapticPalette);
+      drawWave(audioBuf, -1, AUDIO_WAVE_PALETTE);
+      drawWave(hapticBuf, 1, HAPTIC_WAVE_PALETTE);
+      this._drawSierpinskiGoldTriangles(ctx, dirX, clipX, clipW, cx, cy, halfW, rowH, phase, colOffset, shrink, nowMs);
 
       ctx.restore();
     };
 
     drawSide(-1, 0, cx, this.intensityBuffers.audioLeft, this.intensityBuffers.hapticLeft);
     drawSide(1, cx, w - cx, this.intensityBuffers.audioRight, this.intensityBuffers.hapticRight);
-
-    // Horizontal center baseline separating top audio & bottom haptics waves
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, cy);
-    ctx.lineTo(w, cy);
-    ctx.stroke();
 
     ctx.restore();
   }
@@ -2844,32 +3282,25 @@ export class DualSenseOrientationVisualizer {
 
     const ctx = this.hudCtx;
     ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, w, h);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, pw, ph);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // Camera basis matching mat4LookAt(camPos, camTarget, {0,0,1})
-    const fx = this.camTarget.x - this.camPos.x;
-    const fy = this.camTarget.y - this.camPos.y;
-    const fz = this.camTarget.z - this.camPos.z;
-    const fLen = Math.hypot(fx, fy, fz) || 1;
-    const fwd = { x: fx / fLen, y: fy / fLen, z: fz / fLen };
-    // right = normalize(fwd x up(0,0,1)) = (fwd.y, -fwd.x, 0)
-    const rx = fwd.y, ry = -fwd.x, rz = 0;
-    const rLen = Math.hypot(rx, ry, rz) || 1;
-    const camRight = { x: rx / rLen, y: ry / rLen, z: rz / rLen };
-    // up = right x fwd
-    const camUp = {
-      x: camRight.y * fwd.z - camRight.z * fwd.y,
-      y: camRight.z * fwd.x - camRight.x * fwd.z,
-      z: camRight.x * fwd.y - camRight.y * fwd.x,
-    };
+    const fwd = this._camFwd;
+    const camRight = this._camRight;
+    const camUp = this._camUp;
+    const worldScratch = this._hudVecScratch;
+    const projOut = this._hudProjScratch;
 
-    const project = (localVec, cx, cy, scale) => {
-      const world = rotateVecByQuat(localVec, q);
-      const px = world.x * camRight.x + world.y * camRight.y + world.z * camRight.z;
-      const py = world.x * camUp.x + world.y * camUp.y + world.z * camUp.z;
-      const pz = -(world.x * fwd.x + world.y * fwd.y + world.z * fwd.z);
-      return { x: cx + px * scale, y: cy - py * scale, depth: pz };
+    const projectInto = (out, lx, ly, lz, cx, cy, scale) => {
+      rotateVecByQuatInto(worldScratch, lx, ly, lz, q);
+      const px = worldScratch.x * camRight.x + worldScratch.y * camRight.y + worldScratch.z * camRight.z;
+      const py = worldScratch.x * camUp.x + worldScratch.y * camUp.y + worldScratch.z * camUp.z;
+      const pz = -(worldScratch.x * fwd.x + worldScratch.y * fwd.y + worldScratch.z * fwd.z);
+      out.x = cx + px * scale;
+      out.y = cy - py * scale;
+      out.depth = pz;
+      return out;
     };
 
     // --- Top-Left: Accelerometer 3-Axis Vector Diagram ---
@@ -2879,22 +3310,22 @@ export class DualSenseOrientationVisualizer {
     const accel = this.filter.lastAccel;
 
     // Negate proper acceleration so the vectors point in the direction of gravity (down at rest)
-    const clampG = (v) => Math.max(-1.8, Math.min(1.8, -v));
-    const accelAxes = [
-      { vec: { x: clampG(accel.x), y: 0, z: 0 }, color: '#ef4444' },
-      { vec: { x: 0, y: clampG(accel.y), z: 0 }, color: '#22c55e' },
-      { vec: { x: 0, y: 0, z: clampG(accel.z) }, color: '#3b82f6' },
-    ];
+    const gxVal = Math.max(-1.8, Math.min(1.8, -accel.x));
+    const gyVal = Math.max(-1.8, Math.min(1.8, -accel.y));
+    const gzVal = Math.max(-1.8, Math.min(1.8, -accel.z));
 
     ctx.lineWidth = 1;
-    for (const ax of accelAxes) {
-      const tip = project(ax.vec, accelCx, accelCy, accelScale);
-      ctx.strokeStyle = ax.color;
-      ctx.beginPath();
-      ctx.moveTo(accelCx, accelCy);
-      ctx.lineTo(tip.x, tip.y);
-      ctx.stroke();
-    }
+    projectInto(projOut, gxVal, 0, 0, accelCx, accelCy, accelScale);
+    ctx.strokeStyle = '#ef4444';
+    ctx.beginPath(); ctx.moveTo(accelCx, accelCy); ctx.lineTo(projOut.x, projOut.y); ctx.stroke();
+
+    projectInto(projOut, 0, gyVal, 0, accelCx, accelCy, accelScale);
+    ctx.strokeStyle = '#22c55e';
+    ctx.beginPath(); ctx.moveTo(accelCx, accelCy); ctx.lineTo(projOut.x, projOut.y); ctx.stroke();
+
+    projectInto(projOut, 0, 0, gzVal, accelCx, accelCy, accelScale);
+    ctx.strokeStyle = '#3b82f6';
+    ctx.beginPath(); ctx.moveTo(accelCx, accelCy); ctx.lineTo(projOut.x, projOut.y); ctx.stroke();
 
     // --- Top-Right: Gyroscope 3-Ring Dot Diagram ---
     const gyroCx = w - 36;
@@ -2907,50 +3338,38 @@ export class DualSenseOrientationVisualizer {
     this.gyroPhases.y += gyro.y * dtSec * speedScale;
     this.gyroPhases.z += gyro.z * dtSec * speedScale;
 
-    const lerpChannel = (a, b, t) => Math.round(a + (b - a) * t);
-    const mixNeutralColor = (rgb, t) => {
-      const r = lerpChannel(148, rgb[0], t);
-      const g = lerpChannel(163, rgb[1], t);
-      const b = lerpChannel(184, rgb[2], t);
-      return `rgba(${r}, ${g}, ${b}, ${0.55 + 0.45 * t})`;
-    };
-
     const numDots = 12;
-    const gyroRings = [
-      {
-        rate: gyro.x,
-        phase: this.gyroPhases.x,
-        rgb: [239, 68, 68],
-        pt: (a) => ({ x: 0, y: Math.cos(a), z: Math.sin(a) }),
-      },
-      {
-        rate: gyro.y,
-        phase: this.gyroPhases.y,
-        rgb: [34, 197, 94],
-        pt: (a) => ({ x: Math.sin(a), y: 0, z: Math.cos(a) }),
-      },
-      {
-        rate: gyro.z,
-        phase: this.gyroPhases.z,
-        rgb: [59, 130, 246],
-        pt: (a) => ({ x: Math.cos(a), y: Math.sin(a), z: 0 }),
-      },
-    ];
+    const dots = this._hudDots;
+    let dotIdx = 0;
 
-    const dotsToDraw = [];
-    for (const ring of gyroRings) {
-      const intensity = Math.min(1, Math.abs(ring.rate) / 3.0);
+    for (let axisIdx = 0; axisIdx < 3; axisIdx++) {
+      const rate = axisIdx === 0 ? gyro.x : axisIdx === 1 ? gyro.y : gyro.z;
+      const phase = axisIdx === 0 ? this.gyroPhases.x : axisIdx === 1 ? this.gyroPhases.y : this.gyroPhases.z;
+      const rgb = HUD_GYRO_RING_RGB[axisIdx];
+      const intensity = Math.min(1, Math.abs(rate) / 3.0);
       const size = 1 + intensity * 2.5;
-      const color = mixNeutralColor(ring.rgb, intensity);
+      const cr = Math.round(148 + (rgb[0] - 148) * intensity);
+      const cg = Math.round(163 + (rgb[1] - 163) * intensity);
+      const cb = Math.round(184 + (rgb[2] - 184) * intensity);
+      const color = `rgba(${cr}, ${cg}, ${cb}, ${0.55 + 0.45 * intensity})`;
+
       for (let i = 0; i < numDots; i++) {
-        const angle = (i / numDots) * Math.PI * 2 + ring.phase;
-        const p = project(ring.pt(angle), gyroCx, gyroCy, gyroRadius);
-        dotsToDraw.push({ x: p.x, y: p.y, depth: p.depth, size, color });
+        const angle = (i / numDots) * Math.PI * 2 + phase;
+        const ca = Math.cos(angle);
+        const sa = Math.sin(angle);
+        const lx = axisIdx === 0 ? 0 : axisIdx === 1 ? sa : ca;
+        const ly = axisIdx === 0 ? ca : axisIdx === 1 ? 0 : sa;
+        const lz = axisIdx === 0 ? sa : axisIdx === 1 ? ca : 0;
+        const d = dots[dotIdx++];
+        projectInto(d, lx, ly, lz, gyroCx, gyroCy, gyroRadius);
+        d.size = size;
+        d.color = color;
       }
     }
 
-    dotsToDraw.sort((a, b) => a.depth - b.depth);
-    for (const d of dotsToDraw) {
+    dots.sort((a, b) => a.depth - b.depth);
+    for (let i = 0; i < dots.length; i++) {
+      const d = dots[i];
       ctx.fillStyle = d.color;
       const half = d.size * 0.5;
       ctx.fillRect(Math.round(d.x - half), Math.round(d.y - half), Math.max(1, Math.round(d.size)), Math.max(1, Math.round(d.size)));

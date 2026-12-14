@@ -56,14 +56,27 @@ const DUALSENSE_AUDIO_WORKLET_CODE = `
       this.port.onmessage = (e) => {
         if (e.data.action === 'stop') {
           this.active = false;
+          if (this.workerPort) {
+            this.workerPort.onmessage = null;
+            try { this.workerPort.close(); } catch {}
+            this.workerPort = null;
+          }
         } else if (e.data.action === 'set-frames-per-packet') {
           this.chunkFrames = e.data.framesPerPacket === 1 ? 512 : 1024;
           this.samplesAccumulated = 0;
         } else if (e.data.action === 'set-audio-port') {
+          if (this.workerPort) {
+            this.workerPort.onmessage = null;
+            try { this.workerPort.close(); } catch {}
+          }
           this.workerPort = e.data.port;
           this.workerPort.onmessage = (we) => {
             if (we.data.action === 'recycle-buffers' && we.data.buffers) {
-              we.data.buffers.forEach((b) => this.bufferPool.push(new Float32Array(b)));
+              for (let i = 0; i < we.data.buffers.length; i++) {
+                if (this.bufferPool.length < 16) {
+                  this.bufferPool.push(new Float32Array(we.data.buffers[i]));
+                }
+              }
             }
           };
         }
@@ -78,25 +91,26 @@ const DUALSENSE_AUDIO_WORKLET_CODE = `
       const inputR = input && input[1] ? input[1] : inputL;
       const inputHapticL = input && input[2] ? input[2] : inputL;
       const inputHapticR = input && input[3] ? input[3] : inputR;
+      const blockLen = inputL ? inputL.length : 128;
 
-      for (let i = 0; i < 128; i++) {
+      for (let i = 0; i < blockLen; i++) {
         this.bufferL[this.samplesAccumulated] = inputL ? inputL[i] : 0;
         this.bufferR[this.samplesAccumulated] = inputR ? inputR[i] : 0;
         this.bufferHapticL[this.samplesAccumulated] = inputHapticL ? inputHapticL[i] : 0;
         this.bufferHapticR[this.samplesAccumulated] = inputHapticR ? inputHapticR[i] : 0;
         this.samplesAccumulated++;
 
-        if (this.samplesAccumulated === this.chunkFrames) {
-          const frames = this.chunkFrames;
-          const pcm = this.bufferPool.pop() || new Float32Array(2048);
-          const hapticPcm = this.bufferPool.pop() || new Float32Array(2048);
-          for (let s = 0; s < frames; s++) {
-            pcm[s * 2] = this.bufferL[s];
-            pcm[s * 2 + 1] = this.bufferR[s];
-            hapticPcm[s * 2] = this.bufferHapticL[s];
-            hapticPcm[s * 2 + 1] = this.bufferHapticR[s];
-          }
+        if (this.samplesAccumulated >= this.chunkFrames) {
           if (this.workerPort) {
+            const frames = this.chunkFrames;
+            const pcm = this.bufferPool.pop() || new Float32Array(2048);
+            const hapticPcm = this.bufferPool.pop() || new Float32Array(2048);
+            for (let s = 0; s < frames; s++) {
+              pcm[s * 2] = this.bufferL[s];
+              pcm[s * 2 + 1] = this.bufferR[s];
+              hapticPcm[s * 2] = this.bufferHapticL[s];
+              hapticPcm[s * 2 + 1] = this.bufferHapticR[s];
+            }
             this.workerPort.postMessage(
               { type: 'audio-chunk', pcm, hapticPcm, frames },
               [pcm.buffer, hapticPcm.buffer]
@@ -270,15 +284,19 @@ export class DualSenseClient extends EventTarget {
     super();
     this.workerUrl = workerUrl;
     this.worker = null;
+    this._initPromise = null;
     this.isReady = false;
     this.hidDevice = null;
     this._isConnecting = false;
     this._isDisconnecting = false;
-    this._resolveHidReady = null;
-    this._resolveHidDisconnected = null;
+    this._hasEmittedConnect = false;
+    this._hidRequestSeq = 0;
+    this._pendingHidReady = null;
+    this._pendingHidDisconnected = null;
     this._registeredAudioContexts = new WeakSet();
     this._activeWorkletNode = null;
     this._workletConnected = false;
+    this._attachedAudioNodes = null;
     /** @type {AudioContext | null} */
     this.audioContext = null;
     /** @type {GainNode | null} */
@@ -286,6 +304,7 @@ export class DualSenseClient extends EventTarget {
     /** @type {GainNode | null} */
     this.hapticInput = null;
     this._audioAttachPromise = null;
+    this._audioAttachContext = null;
 
     this.controls = {
       isSoundEnabled: true,
@@ -304,10 +323,13 @@ export class DualSenseClient extends EventTarget {
       if (e.device === this.hidDevice) {
         this._emitLog('Device physically disconnected.');
         if (this.worker) {
-          this.worker.postMessage({ action: 'disconnect-hid' });
+          this.worker.postMessage({ action: 'disconnect-hid', requestId: ++this._hidRequestSeq });
         }
         this.hidDevice = null;
-        this.dispatchEvent(new CustomEvent('disconnect', { detail: { manual: false } }));
+        if (this._hasEmittedConnect) {
+          this._hasEmittedConnect = false;
+          this.dispatchEvent(new CustomEvent('disconnect', { detail: { manual: false } }));
+        }
       }
     };
   }
@@ -330,82 +352,132 @@ export class DualSenseClient extends EventTarget {
    * @returns {Promise<void>}
    */
   async init() {
-    if (this.worker) return;
+    if (this._initPromise) return this._initPromise;
+    if (this.worker && this.isReady) return;
 
-    this.worker = this.workerUrl
-      ? new Worker(this.workerUrl, { type: 'module' })
-      : new Worker(new URL('./dualsense-worker.js', import.meta.url), { type: 'module' });
-    this.worker.postMessage({
-      action: 'init-opus',
-      config: {
-        sampleRate: SAMPLE_RATE,
-        channels: CHANNELS,
-        application: 2049,
-        bitrate: OPUS_PACKET_BYTES * 8 * 100,
-        vbr: false,
-        frameSize: FRAMES_PER_OPUS_PACKET,
-        complexity: 10,
-      },
-    });
+    this._initPromise = (async () => {
+      const worker = this.workerUrl
+        ? new Worker(this.workerUrl, { type: 'module' })
+        : new Worker(new URL('./dualsense-worker.js', import.meta.url), { type: 'module' });
+      this.worker = worker;
 
-    await new Promise((resolve, reject) => {
-      this.worker.onmessage = (e) => {
-        const { status } = e.data;
-        if (status === 'ready') {
-          this.isReady = true;
-          this.dispatchEvent(new CustomEvent('ready'));
-          resolve();
-        } else if (status === 'hid-ready') {
-          if (this._resolveHidReady) {
-            this._resolveHidReady(e.data.ok);
-            this._resolveHidReady = null;
-          }
-        } else if (status === 'hid-disconnected') {
-          if (this._resolveHidDisconnected) {
-            this._resolveHidDisconnected();
-            this._resolveHidDisconnected = null;
-          }
-        } else if (status === 'error') {
-          if (!this.isReady) {
-            reject(new Error(e.data.message));
-          }
-          this.dispatchEvent(new CustomEvent('error', { detail: { message: e.data.message } }));
-        } else if (status === 'power') {
-          if (!this.isConnected) return;
-          const { percent, plugged, charging, full, error, abnormalVoltage, abnormalTemperature } = e.data;
-          const isCharging = Boolean(charging || plugged);
-          const lowBattery = !isCharging && !full && (error || percent <= 20 || abnormalVoltage || abnormalTemperature);
-          this.dispatchEvent(new CustomEvent('power', {
-            detail: { percent, plugged, charging: isCharging, full, error, abnormalVoltage, abnormalTemperature, lowBattery },
-          }));
-        } else if (status === 'heartbeat') {
-          this.dispatchEvent(new CustomEvent('metrics', { detail: e.data.metrics }));
-        } else if (status === 'headset') {
-          this.controls.currentTarget = e.data.plugged ? 'headset' : 'speaker';
-          this.dispatchEvent(new CustomEvent('headset', { detail: { plugged: Boolean(e.data.plugged) } }));
-        } else if (status === 'motion') {
-          this.dispatchEvent(new CustomEvent('input', {
-            detail: {
-              motion: e.data.motion,
-              motionBatch: e.data.motionBatch,
-              axes: e.data.axes,
-              buttons: e.data.buttons,
-              touches: e.data.touches,
-              plugged: e.data.plugged,
-              feedback: e.data.feedback,
+      try {
+        await new Promise((resolve, reject) => {
+          const failPending = (message) => {
+            if (!this.isReady) {
+              reject(new Error(message));
+            }
+            if (this._pendingHidReady) {
+              this._pendingHidReady.resolve(false);
+              this._pendingHidReady = null;
+            }
+            if (this._pendingHidDisconnected) {
+              this._pendingHidDisconnected.resolve();
+              this._pendingHidDisconnected = null;
+            }
+            this.dispatchEvent(new CustomEvent('error', { detail: { message } }));
+          };
+
+          worker.onerror = (ev) => {
+            failPending(ev?.message || 'DualSense worker error');
+          };
+          worker.onmessageerror = () => {
+            failPending('DualSense worker message serialization error');
+          };
+
+          worker.onmessage = (e) => {
+            const { status } = e.data || {};
+            if (status === 'ready') {
+              this.isReady = true;
+              this.dispatchEvent(new CustomEvent('ready'));
+              resolve();
+            } else if (status === 'hid-ready') {
+              if (this._pendingHidReady && e.data.requestId === this._pendingHidReady.id) {
+                const { resolve: resolveReady } = this._pendingHidReady;
+                this._pendingHidReady = null;
+                resolveReady(Boolean(e.data.ok));
+              }
+            } else if (status === 'hid-disconnected') {
+              if (this._pendingHidDisconnected && e.data.requestId === this._pendingHidDisconnected.id) {
+                const { resolve: resolveDisc } = this._pendingHidDisconnected;
+                this._pendingHidDisconnected = null;
+                resolveDisc();
+              }
+            } else if (status === 'error') {
+              if (!this.isReady) {
+                reject(new Error(e.data.message));
+              }
+              this.dispatchEvent(new CustomEvent('error', { detail: { message: e.data.message } }));
+            } else if (status === 'power') {
+              if (!this.isConnected) return;
+              const { percent, plugged, charging, full, error, abnormalVoltage, abnormalTemperature } = e.data;
+              const isCharging = Boolean(charging || plugged);
+              const lowBattery = !isCharging && !full && (error || percent <= 20 || abnormalVoltage || abnormalTemperature);
+              this.dispatchEvent(new CustomEvent('power', {
+                detail: { percent, plugged, charging: isCharging, full, error, abnormalVoltage, abnormalTemperature, lowBattery },
+              }));
+            } else if (status === 'heartbeat') {
+              this.dispatchEvent(new CustomEvent('metrics', { detail: e.data.metrics }));
+            } else if (status === 'headset') {
+              if (!this.isConnected) return;
+              this.controls.currentTarget = e.data.plugged ? 'headset' : 'speaker';
+              this.dispatchEvent(new CustomEvent('headset', { detail: { plugged: Boolean(e.data.plugged) } }));
+            } else if (status === 'motion') {
+              if (!this.isConnected) return;
+              this.dispatchEvent(new CustomEvent('input', {
+                detail: {
+                  motion: e.data.motion,
+                  motionBatch: e.data.motionBatch,
+                  axes: e.data.axes,
+                  buttons: e.data.buttons,
+                  touches: e.data.touches,
+                  plugged: e.data.plugged,
+                  feedback: e.data.feedback,
+                },
+              }));
+            } else if (status === 'keydown' || status === 'keyup') {
+              if (!this.isConnected) return;
+              this.dispatchEvent(new CustomEvent(status, { detail: { key: e.data.key } }));
+            }
+          };
+
+          worker.postMessage({
+            action: 'init-opus',
+            config: {
+              sampleRate: SAMPLE_RATE,
+              channels: CHANNELS,
+              application: 2049,
+              bitrate: OPUS_PACKET_BYTES * 8 * 100,
+              vbr: false,
+              frameSize: FRAMES_PER_OPUS_PACKET,
+              complexity: 10,
             },
-          }));
-        } else if (status === 'keydown' || status === 'keyup') {
-          this.dispatchEvent(new CustomEvent(status, { detail: { key: e.data.key } }));
-        }
-      };
-    });
+          });
+        });
 
-    if (typeof navigator !== 'undefined' && navigator.hid) {
-      navigator.hid.addEventListener('connect', this._onHidConnect);
-      navigator.hid.addEventListener('disconnect', this._onHidDisconnect);
-      await this.autoConnect();
-    }
+        if (typeof navigator !== 'undefined' && navigator.hid) {
+          navigator.hid.removeEventListener('connect', this._onHidConnect);
+          navigator.hid.removeEventListener('disconnect', this._onHidDisconnect);
+          navigator.hid.addEventListener('connect', this._onHidConnect);
+          navigator.hid.addEventListener('disconnect', this._onHidDisconnect);
+          await this.autoConnect();
+        }
+      } catch (err) {
+        if (!this.isReady) {
+          worker.onmessage = null;
+          worker.onerror = null;
+          worker.onmessageerror = null;
+          try { worker.terminate(); } catch {}
+          if (this.worker === worker) {
+            this.worker = null;
+          }
+          this._initPromise = null;
+        }
+        throw err;
+      }
+    })();
+
+    return this._initPromise;
   }
 
   /**
@@ -414,7 +486,10 @@ export class DualSenseClient extends EventTarget {
    * @returns {Promise<void>}
    */
   async autoConnect() {
-    if (this.hidDevice) return;
+    if (this.isConnected) return;
+    if (this.hidDevice && !this.hidDevice.opened) {
+      this.hidDevice = null;
+    }
     let devices = await navigator.hid.getDevices();
     devices = devices.filter(isDualSenseBluetooth);
     if (devices.length === 0) return;
@@ -477,12 +552,15 @@ export class DualSenseClient extends EventTarget {
     if (!this.hidDevice || this._isDisconnecting) return;
     this._isDisconnecting = true;
     const device = this.hidDevice;
+    const shouldEmitDisconnect = this._hasEmittedConnect;
     this.hidDevice = null;
+    this._hasEmittedConnect = false;
     try {
       if (this.worker) {
+        const requestId = ++this._hidRequestSeq;
         await new Promise((resolve) => {
-          this._resolveHidDisconnected = resolve;
-          this.worker.postMessage({ action: 'disconnect-hid' });
+          this._pendingHidDisconnected = { id: requestId, resolve };
+          this.worker.postMessage({ action: 'disconnect-hid', requestId });
         });
       }
       if (device.opened) {
@@ -490,14 +568,19 @@ export class DualSenseClient extends EventTarget {
       }
       try { await device.forget(); } catch (e) {}
       this._emitLog('Disconnected from device.');
-      this.dispatchEvent(new CustomEvent('disconnect', { detail: { manual: true } }));
+      if (shouldEmitDisconnect) {
+        this.dispatchEvent(new CustomEvent('disconnect', { detail: { manual: true } }));
+      }
     } finally {
       this._isDisconnecting = false;
     }
   }
 
   async _onConnect(device) {
-    if (this.hidDevice || this._isConnecting || !device) return;
+    if (this.hidDevice && !this.hidDevice.opened) {
+      this.hidDevice = null;
+    }
+    if (this.isConnected || this._isConnecting || !device) return;
     this._isConnecting = true;
     try {
       const vidpid = `${hex16(device.vendorId)}:${hex16(device.productId)}`;
@@ -512,19 +595,28 @@ export class DualSenseClient extends EventTarget {
 
       this.hidDevice = device;
       if (this.worker) {
+        const requestId = ++this._hidRequestSeq;
         const ok = await new Promise((resolve) => {
-          this._resolveHidReady = resolve;
-          this.worker.postMessage({ action: 'init-hid', controls: this.controls });
+          this._pendingHidReady = { id: requestId, resolve };
+          this.worker.postMessage({ action: 'init-hid', requestId, controls: this.controls });
         });
         if (!ok) {
           if (this.hidDevice === device) {
             this.hidDevice = null;
           }
+          if (device.opened) {
+            try { await device.close(); } catch (e) {}
+          }
           return;
         }
       }
 
-      if (this.hidDevice !== device || !device.opened) return;
+      if (this.hidDevice !== device || !device.opened) {
+        if (device.opened && this.hidDevice !== device) {
+          try { await device.close(); } catch (e) {}
+        }
+        return;
+      }
 
       this._emitLog(`Connected: ${device.productName} [${vidpid}]`);
 
@@ -533,13 +625,17 @@ export class DualSenseClient extends EventTarget {
       }
 
       this._emitLog('Initial handshake completed successfully!');
+      this._hasEmittedConnect = true;
       this.dispatchEvent(new CustomEvent('connect', {
         detail: { device, productName: device.productName, vidpid },
       }));
     } catch (err) {
       this._emitLog(`Failed to connect ${device.productName}: ${err.message}`);
-      if (this.hidDevice && !this.hidDevice.opened) {
+      if (this.hidDevice === device) {
         this.hidDevice = null;
+      }
+      if (device && device.opened) {
+        try { await device.close(); } catch (e) {}
       }
     } finally {
       this._isConnecting = false;
@@ -660,6 +756,43 @@ export class DualSenseClient extends EventTarget {
     this._workletConnected = true;
   }
 
+  _teardownAttachedAudioNodes() {
+    const nodes = this._attachedAudioNodes;
+    this._attachedAudioNodes = null;
+    if (nodes) {
+      for (const n of nodes) {
+        try { n.disconnect(); } catch {}
+      }
+    }
+    if (this._activeWorkletNode) {
+      try {
+        this._activeWorkletNode.port.postMessage({ action: 'stop' });
+        this._activeWorkletNode.port.onmessage = null;
+        this._activeWorkletNode.port.close();
+      } catch {}
+      try { this._activeWorkletNode.disconnect(); } catch {}
+      this._activeWorkletNode = null;
+      this._workletConnected = false;
+    }
+    this.audioContext = null;
+    this.audioInput = null;
+    this.hapticInput = null;
+  }
+
+  async _resumeAudioContextSafe(audioContext) {
+    if (!audioContext || audioContext.state !== 'suspended') return;
+    const hasActivation =
+      typeof navigator === 'undefined' ||
+      !navigator.userActivation ||
+      navigator.userActivation.hasBeenActive;
+    if (hasActivation) {
+      await audioContext.resume();
+    } else {
+      // Avoid stalling attachAudioContext before the first DOM user gesture
+      audioContext.resume().catch(() => {});
+    }
+  }
+
   /**
    * Attach an `AudioContext` to this client and expose mixable stereo `audioInput`
    * and `hapticInput` GainNodes routed into the 4-channel DualSense AudioWorkletNode.
@@ -668,10 +801,12 @@ export class DualSenseClient extends EventTarget {
    * @returns {Promise<{ audioInput: GainNode, hapticInput: GainNode, workletNode: AudioWorkletNode }>}
    */
   async attachAudioContext(audioContext) {
+    if (!audioContext || audioContext.state === 'closed') {
+      throw new Error('Cannot attach a closed AudioContext');
+    }
+
     if (this.audioContext === audioContext && this._activeWorkletNode && this.audioInput && this.hapticInput) {
-      if (audioContext.state === 'suspended') {
-        await audioContext.resume();
-      }
+      await this._resumeAudioContextSafe(audioContext);
       return {
         audioInput: this.audioInput,
         hapticInput: this.hapticInput,
@@ -679,13 +814,17 @@ export class DualSenseClient extends EventTarget {
       };
     }
 
-    if (this._audioAttachPromise) {
+    if (this._audioAttachPromise && this._audioAttachContext === audioContext) {
       return this._audioAttachPromise;
     }
 
-    this._audioAttachPromise = (async () => {
-      if (audioContext.state === 'suspended') {
-        await audioContext.resume();
+    const attachPromise = (async () => {
+      if (this.audioContext && this.audioContext !== audioContext) {
+        this._teardownAttachedAudioNodes();
+      }
+      await this._resumeAudioContextSafe(audioContext);
+      if (audioContext.state === 'closed') {
+        throw new Error('AudioContext closed during attach');
       }
 
       const workletNode = await this.createAudioNode(audioContext);
@@ -699,7 +838,6 @@ export class DualSenseClient extends EventTarget {
       const zeroGain = audioContext.createGain();
       zeroGain.gain.value = 0;
 
-      // Web Audio ChannelMerger sums stereo inputs onto channels 0..1 / 2..3?
       // Use a splitter per bus so stereo L/R stay separated across the 4 worklet channels.
       const audioSplitter = audioContext.createChannelSplitter(2);
       const hapticSplitter = audioContext.createChannelSplitter(2);
@@ -717,13 +855,20 @@ export class DualSenseClient extends EventTarget {
       this.audioContext = audioContext;
       this.audioInput = audioInput;
       this.hapticInput = hapticInput;
+      this._attachedAudioNodes = [audioInput, hapticInput, audioSplitter, hapticSplitter, merger, zeroGain];
       return { audioInput, hapticInput, workletNode };
     })();
 
+    this._audioAttachPromise = attachPromise;
+    this._audioAttachContext = audioContext;
+
     try {
-      return await this._audioAttachPromise;
+      return await attachPromise;
     } finally {
-      this._audioAttachPromise = null;
+      if (this._audioAttachPromise === attachPromise) {
+        this._audioAttachPromise = null;
+        this._audioAttachContext = null;
+      }
     }
   }
 
@@ -746,11 +891,21 @@ export class DualSenseClient extends EventTarget {
       }
     }
 
+    if (this._activeWorkletNode) {
+      try {
+        this._activeWorkletNode.port.postMessage({ action: 'stop' });
+        this._activeWorkletNode.port.onmessage = null;
+        this._activeWorkletNode.port.close();
+      } catch {}
+      try { this._activeWorkletNode.disconnect(); } catch {}
+    }
+
     const workletNode = new AudioWorkletNode(audioContext, 'dualsense-audio-processor', {
       outputChannelCount: [4],
       processorOptions: { framesPerPacket: this.controls.framesPerPacket },
     });
     this._activeWorkletNode = workletNode;
+    this._workletConnected = false;
     this._connectWorkletToWorker(workletNode);
 
     return workletNode;
