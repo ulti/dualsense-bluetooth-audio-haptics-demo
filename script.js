@@ -5,7 +5,7 @@ import { WaterfallVisualizer } from './waterfall-visualizer.js';
 import { PianoSynth } from './piano-synth.js';
 import { OcarinaSynth, OOT_3D_OCARINA_BUTTONS } from './ocarina-synth.js';
 import { DrumSynth } from './drum-synth.js';
-import { DualSenseOrientationVisualizer } from './orientation-visualizer.js';
+import { DualSenseOrientationVisualizer, quatToEulerDeg } from './orientation-visualizer.js';
 import { PerfHud } from './perf-hud.js';
 import {
   OPTIONAL_F0_MODELS,
@@ -197,9 +197,24 @@ function resetDrumTriggerState() {
 }
 
 let isWindowBlurred = !document.hasFocus();
+let isCapturePermissionPromptOpen = false;
+let postCaptureFocusGrace = false;
+let capturePermissionSettledAt = -1e9;
+
+function isGamepadActiveForPage() {
+  if (document.visibilityState !== 'visible') return false;
+  if (isCapturePermissionPromptOpen) return false;
+  if (document.hasFocus() && !isWindowBlurred) return true;
+  if (postCaptureFocusGrace) return true;
+  if (performance.now() - capturePermissionSettledAt <= 1500) {
+    postCaptureFocusGrace = true;
+    return true;
+  }
+  return false;
+}
 
 function isPageActiveForAudio() {
-  return document.visibilityState === 'visible' && document.hasFocus() && !isWindowBlurred;
+  return isGamepadActiveForPage();
 }
 
 function updateRightSnareTrigger(val, nowMs, focused) {
@@ -377,7 +392,11 @@ function updateDrumTriggers(axes) {
 }
 
 const perfHud = new PerfHud();
-const simulatedCursor = new DualSenseCursor({ haptics, perfHud });
+const simulatedCursor = new DualSenseCursor({
+  haptics,
+  perfHud,
+  isFocusActive: () => isGamepadActiveForPage(),
+});
 const registeredPitchContexts = new WeakSet();
 let masterInput = null;
 let speakerGain = null;
@@ -413,6 +432,7 @@ let intensityHistory = [];
 let lastBeatBlinkMs = 0;
 let lastDownbeatBlinkMs = 0;
 let lastEnergySample = 0;
+let beatBlinkOffTimer = null;
 
 // --- DOM Elements ---
 const connectBtn = document.getElementById("connect-btn");
@@ -1105,17 +1125,126 @@ function computeLightsFromEnergy(
 }
 
 const LIGHTS_LANE_SPEED_MULT = 3;
-const LIGHTS_LANE_MAX_HISTORY = 48;
+const LIGHTS_LANE_FADE_SEC = 6.0;
+const LIGHTS_LANE_MAX_HISTORY = 192;
+const LIGHTS_TILT_DEADZONE_DEG = 6.5; // level deadband around flat flight so desk/neutral hold doesn't drift
+const LIGHTS_TILT_MAX_DEG = 38.0;     // full flight-speed bank/pitch tilt angle (degrees)
+const LIGHTS_CAM_SPEED_X = 2.4;       // corridor-units/sec left/right at full bank angle
+const LIGHTS_CAM_CENTER_PULL = 1.8;   // elastic return-to-center rate (1/s) when controller levels out
+const LIGHTS_CAM_SPEED_Y = 1.25;      // altitude-units/sec up/down at full pitch angle
+const LIGHTS_CAM_FOLLOW_TAU = 0.16;   // StarFox trailing camera follow lag (seconds)
+
+const lightsHighwayCamera = {
+  // Invisible Arwing position inside the bounded flight box: x in [-1, 1] (P1..P5 center), y in [0, 1] (low..maxCamH)
+  arwingX: 0,
+  arwingY: 0.75,
+  // Level trailing camera position smoothly following the Arwing (pure translation, zero pitch/roll tilt)
+  camX: 0,
+  camY: 0.75,
+  steerX: 0,
+  steerY: 0,
+  lastFrameMs: 0,
+};
+
 const lightsLaneState = {
-  current: { rgb: [0, 0, 0], playerLights: [0, 0, 0, 0, 0], muteLight: 0 },
-  pending: { r: 0, g: 0, b: 0, rgbMag: 0, p: [0, 0, 0, 0, 0], mute: 0, hasSample: false },
+  current: { rgb: [0, 0, 0], intensity: 0, playerLights: [0, 0, 0, 0, 0], muteLight: 0 },
+  pending: {
+    r: 0, g: 0, b: 0, rgbMag: 0, intensity: 0, p: [0, 0, 0, 0, 0], mute: 0, hasSample: false,
+    leftU: null, rightU: null, dLeftOffset: null, dRightOffset: null,
+  },
   history: [],
   scrollPhase: 0,
   rowOffset: 0,
   lastFrameMs: 0,
   standaloneRafId: null,
   clearedWhileIdle: false,
+  bloomMips: null,
+  towerDrawList: [],
 };
+
+function applyLightsEmissiveBloom(ctx, srcCanvas, width, height) {
+  // Ultra-cheap 3-level bilinear mip bloom (~2,600 px total, zero shadowBlur/filter cost)
+  if (!lightsLaneState.bloomMips) {
+    lightsLaneState.bloomMips = [3, 6, 12].map((div) => {
+      const c = document.createElement('canvas');
+      return { div, canvas: c, ctx: c.getContext('2d') };
+    });
+  }
+  const mips = lightsLaneState.bloomMips;
+  let prev = srcCanvas;
+  for (let i = 0; i < mips.length; i++) {
+    const m = mips[i];
+    const mw = Math.max(4, Math.round(width / m.div));
+    const mh = Math.max(2, Math.round(height / m.div));
+    if (m.canvas.width !== mw || m.canvas.height !== mh) {
+      m.canvas.width = mw;
+      m.canvas.height = mh;
+    }
+    const mctx = m.ctx;
+    if (!mctx) return;
+    mctx.clearRect(0, 0, mw, mh);
+    mctx.imageSmoothingEnabled = true;
+    mctx.drawImage(prev, 0, 0, mw, mh);
+    prev = m.canvas;
+  }
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.imageSmoothingEnabled = true;
+  ctx.globalAlpha = 0.42;
+  ctx.drawImage(mips[0].canvas, 0, 0, width, height);
+  ctx.globalAlpha = 0.46;
+  ctx.drawImage(mips[1].canvas, 0, 0, width, height);
+  ctx.globalAlpha = 0.28;
+  ctx.drawImage(mips[2].canvas, 0, 0, width, height);
+  ctx.restore();
+}
+
+function mapLightsTiltAxis(deg) {
+  const abs = Math.abs(deg);
+  if (abs <= LIGHTS_TILT_DEADZONE_DEG) return 0;
+  const norm = Math.min(1, (abs - LIGHTS_TILT_DEADZONE_DEG) / (LIGHTS_TILT_MAX_DEG - LIGHTS_TILT_DEADZONE_DEG));
+  return Math.sign(deg) * Math.pow(norm, 1.25);
+}
+
+function feedLightsLaneOrientation() {
+  if (!dualsense.isConnected || !orientationVisualizer || !orientationVisualizer.filter || !isGamepadActiveForPage()) {
+    lightsHighwayCamera.steerX = 0;
+    lightsHighwayCamera.steerY = 0;
+    return;
+  }
+  // Hold controller like an Arwing flying forward toward the USB port:
+  //   roll: bank right (+) / bank left (-) -> steer right / left
+  //   pitch: nose up (+) / nose down (-)   -> fly higher / lower
+  const { pitch, roll } = quatToEulerDeg(orientationVisualizer.filter.displayQuat);
+  lightsHighwayCamera.steerX = mapLightsTiltAxis(roll);
+  lightsHighwayCamera.steerY = mapLightsTiltAxis(pitch);
+}
+
+function stepLightsHighwayCamera(nowMs) {
+  const c = lightsHighwayCamera;
+  const dt = c.lastFrameMs > 0
+    ? Math.max(0, Math.min(0.05, (nowMs - c.lastFrameMs) / 1000))
+    : 0;
+  c.lastFrameMs = nowMs;
+  if (dt <= 0) return;
+
+  // Bank left/right steers laterally inside [-1, 1] while always pulling smoothly back toward center (0)
+  const lateralVel = c.steerX * LIGHTS_CAM_SPEED_X - c.arwingX * LIGHTS_CAM_CENTER_PULL;
+  c.arwingX = Math.max(-1, Math.min(1, c.arwingX + lateralVel * dt));
+  if (c.steerX === 0 && Math.abs(c.arwingX) < 1e-4) c.arwingX = 0;
+
+  if (c.steerY !== 0) {
+    c.arwingY = Math.max(0, Math.min(1, c.arwingY + c.steerY * LIGHTS_CAM_SPEED_Y * dt));
+  }
+
+  // Trailing camera smoothly tracks the Arwing's position without angling up or down
+  const follow = 1 - Math.exp(-dt / LIGHTS_CAM_FOLLOW_TAU);
+  c.camX += (c.arwingX - c.camX) * follow;
+  c.camY += (c.arwingY - c.camY) * follow;
+  if (Math.abs(c.arwingX - c.camX) < 1e-4) c.camX = c.arwingX;
+  if (Math.abs(c.arwingY - c.camY) < 1e-4) c.camY = c.arwingY;
+}
 
 function isLightsSampleLit(s) {
   if (!s) return false;
@@ -1168,27 +1297,32 @@ function prepareCanvas2D(canvas, cssW = canvas ? canvas.clientWidth : 0, cssH = 
   return { ctx, width: cssW, height: cssH, dpr, tw, th };
 }
 
-function recordLightsLaneSample(lights) {
+function recordLightsLaneSample(lights, rawIntensity = null) {
   if (!lights) return;
   const rgb = Array.isArray(lights.rgb) ? lights.rgb : [0, 0, 0];
   const r = rgb[0] || 0;
   const g = rgb[1] || 0;
   const b = rgb[2] || 0;
   const rgbMag = r + g + b;
+  const intensity = typeof rawIntensity === 'number'
+    ? Math.max(0, Math.min(1, rawIntensity))
+    : Math.max(r, g, b) / 255;
   const pl = Array.isArray(lights.playerLights) ? lights.playerLights : [0, 0, 0, 0, 0];
   const mute = lights.muteLight ? 1 : 0;
   lightsLaneState.current = {
     rgb: [r, g, b],
+    intensity,
     playerLights: [pl[0] ? 1 : 0, pl[1] ? 1 : 0, pl[2] ? 1 : 0, pl[3] ? 1 : 0, pl[4] ? 1 : 0],
     muteLight: mute,
   };
-  // Latch any on/off LED that was ever lit during the current row interval, and peak-hold brightest RGB hue
+  // Latch any on/off LED that was ever lit during the current row interval, and peak-hold brightest RGB hue/intensity
   const pend = lightsLaneState.pending;
   if (!pend.hasSample) {
     pend.r = r;
     pend.g = g;
     pend.b = b;
     pend.rgbMag = rgbMag;
+    pend.intensity = intensity;
     for (let i = 0; i < 5; i++) pend.p[i] = pl[i] ? 1 : 0;
     pend.mute = mute;
     pend.hasSample = true;
@@ -1198,6 +1332,9 @@ function recordLightsLaneSample(lights) {
       pend.g = g;
       pend.b = b;
       pend.rgbMag = rgbMag;
+    }
+    if (intensity > pend.intensity) {
+      pend.intensity = intensity;
     }
     for (let i = 0; i < 5; i++) {
       if (pl[i]) pend.p[i] = 1;
@@ -1211,12 +1348,22 @@ function recordLightsLaneSample(lights) {
 }
 
 function resetLightsLaneHistory() {
-  lightsLaneState.current = { rgb: [0, 0, 0], playerLights: [0, 0, 0, 0, 0], muteLight: 0 };
-  lightsLaneState.pending = { r: 0, g: 0, b: 0, rgbMag: 0, p: [0, 0, 0, 0, 0], mute: 0, hasSample: false };
+  lightsLaneState.current = { rgb: [0, 0, 0], intensity: 0, playerLights: [0, 0, 0, 0, 0], muteLight: 0 };
+  lightsLaneState.pending = {
+    r: 0, g: 0, b: 0, rgbMag: 0, intensity: 0, p: [0, 0, 0, 0, 0], mute: 0, hasSample: false,
+    leftU: null, rightU: null, dLeftOffset: null, dRightOffset: null,
+  };
   lightsLaneState.history = [];
   lightsLaneState.scrollPhase = 0;
   lightsLaneState.lastFrameMs = 0;
   lightsLaneState.clearedWhileIdle = false;
+  lightsHighwayCamera.arwingX = 0;
+  lightsHighwayCamera.arwingY = 0.75;
+  lightsHighwayCamera.camX = 0;
+  lightsHighwayCamera.camY = 0.75;
+  lightsHighwayCamera.steerX = 0;
+  lightsHighwayCamera.steerY = 0;
+  lightsHighwayCamera.lastFrameMs = 0;
 }
 
 function drawLightsLaneDisplay(nowMs = performance.now()) {
@@ -1224,16 +1371,17 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
   if (!prep) return;
   const { ctx, width, height } = prep;
 
-  // Compute exact 60° equilateral triangle geometry for 7 symmetric Bemani zigzag lanes:
-  // [Lightbar][P1][P2][Mute(under)+P3(over)][P4][P5][Lightbar]
-  const padX = 5;
+  // Compute exact 60° equilateral triangle geometry in foreground highway space:
+  //   5 ground Player LED lanes (3 triangle-widths = 6 ▲▼ tris each) + 2 Mute LED lanes (1 triangle-width = 2 ▲▼ tris each)
+  const PLAYER_LANE_TRIS = 6;
+  const MUTE_LANE_TRIS = 2;
+  const padX = 4;
   const usableW = Math.max(40, width - padX * 2);
-  const gap = Math.max(3.2, Math.min(5.2, width * 0.024));
-  const maxHalfW = (usableW - gap * 6) / 17;
-  const halfW = Math.max(3.5, Math.min(7.4, maxHalfW));
+  const gap = Math.max(2.4, Math.min(4.6, width * 0.019));
+  const maxHalfW = (usableW - gap * 6) / 38;
+  const halfW = Math.max(2.8, Math.min(4.8, maxHalfW));
   const rowH = halfW * Math.sqrt(3);
-  const totalW = 17 * halfW + 6 * gap;
-  const startX = (width - totalW) * 0.5;
+  const towerHalfW = Math.max(halfW * 1.35, 6.0);
 
   // Advance scrolling at 3x spectrum speed for higher temporal resolution without shrinking triangles
   const basePxPerSec = waterfallVisualizer ? waterfallVisualizer.pixelsPerSecond : (220 / 3.5);
@@ -1242,6 +1390,74 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
     ? Math.max(0, Math.min(0.1, (nowMs - lightsLaneState.lastFrameMs) / 1000))
     : 0;
   lightsLaneState.lastFrameMs = nowMs;
+
+  stepLightsHighwayCamera(nowMs);
+
+  // Symmetric ground lane layout matching real DualSense Player LED proportions:
+  //   P2 & P4 sit snugly beside center P3, with 1-triangle-wide Mute LED strips centered midway between P2|P3 and P3|P4;
+  //   P1 & P5 sit wide out near the left/right edges (±0.84*cx)
+  const cx = width * 0.5;
+  const laneSpanHalf = (PLAYER_LANE_TRIS + 1) * 0.5 * halfW; // 3.5 * halfW -> exact Player lane center offset
+  const muteSpanHalf = (MUTE_LANE_TRIS + 1) * 0.5 * halfW;   // 1.5 * halfW -> exact Mute lane center offset
+  const innerGap = Math.max(2.0, gap * 0.75);
+  // Minimum P3->P4 center distance that fits a 1-triangle Mute lane with equal `innerGap` on both sides
+  const minInnerCenterU = (PLAYER_LANE_TRIS + MUTE_LANE_TRIS) * halfW + innerGap * 2;
+  const innerCenterU = Math.max(minInnerCenterU, cx * 0.27);
+  const outerCenterU = Math.max(innerCenterU + PLAYER_LANE_TRIS * halfW + gap * 1.5, cx * 0.84);
+  const lane3P3U = -laneSpanHalf;
+  const lane4U = innerCenterU - laneSpanHalf;
+  const lane5U = outerCenterU - laneSpanHalf;
+  const lane2U = -innerCenterU - laneSpanHalf;
+  const lane1U = -outerCenterU - laneSpanHalf;
+  const muteLeftU = -innerCenterU * 0.5 - muteSpanHalf;
+  const muteRightU = innerCenterU * 0.5 - muteSpanHalf;
+  const playerLaneUs = [lane1U, lane2U, lane3P3U, lane4U, lane5U];
+
+  // Reverse Guitar Hero perspective highway framing the full 6s light history:
+  //   - Lateral pan is strictly bounded between Player LED 1 & Player LED 5 centers and pulls back to center
+  //   - Camera altitude camWorldH stays strictly below maxTowerH so peak tower tops are always above the camera
+  //   - zNear is solved directly from camWorldH so road d = 0 always enters flush at the bottom edge (zero black gap)
+  //   - Each new Lightbar tower spawns at a scattered lateral distance beyond the outer Player LEDs, with its
+  //     exact Star Guitar screen-edge depth frozen at spawn time so placed towers stay anchored in 3D world space
+  const maxDist = LIGHTS_LANE_FADE_SEC * pxPerSec;
+  const refDist = 3.0 * pxPerSec;
+  const { camX, camY } = lightsHighwayCamera;
+  const zRef = refDist * 0.58;
+  const yHorizon = height * 0.08;
+  const yBottom = height + 1.0;
+  const ySpan = Math.max(1, yBottom - yHorizon);
+  const maxTowerH = height * 1.18;
+  const camWorldH = maxTowerH * (0.44 + 0.36 * camY); // capped at 0.80 * maxTowerH (always below peak tower tops)
+  const zNear = Math.max(20, (zRef * camWorldH) / ySpan); // guarantees projectY(_, 0, 0) === yBottom at every camY
+  const p5CenterU = lane5U + laneSpanHalf; // symmetric with p1CenterU = -(lane5U + laneSpanHalf)
+  const camWorldX = camX * p5CenterU;
+  const minProjZ = zNear * 0.55;
+
+  // Scatter towers anywhere beyond the outer Player LEDs out into the distance,
+  // biasing higher-intensity lights farther from the camera while preserving organic left/right scatter,
+  // and constrained per-side so each newly spawned tower enters right at the current screen edge (d >= 0)
+  const laneOuterClearU = lane5U + (PLAYER_LANE_TRIS + 1) * halfW + gap * 2.5;
+  const edgeSpanU = cx * (zNear / Math.max(1, zRef));
+  const minLeftInnerU = Math.max(laneOuterClearU, -camWorldX + edgeSpanU + 4);
+  const minRightInnerU = Math.max(laneOuterClearU, camWorldX + edgeSpanU + 4);
+  const scatterSpanU = Math.max(cx * 2.8, laneOuterClearU * 1.9);
+  const resolveTowerIntensity = (intensityVal, rVal, gVal, bVal) => Math.max(
+    0,
+    Math.min(1, typeof intensityVal === 'number' && intensityVal > 0 ? intensityVal : Math.max(rVal, gVal, bVal) / 255)
+  );
+  const pickScatteredTowerSpawn = (rawInt = 0) => {
+    const intensityT = Math.pow(Math.max(0, Math.min(1, rawInt)), 1.05);
+    const leftT = intensityT * 0.68 + Math.random() * 0.32;
+    const rightT = intensityT * 0.68 + Math.random() * 0.32;
+    const leftInnerU = minLeftInnerU + leftT * scatterSpanU;
+    const rightInnerU = minRightInnerU + rightT * scatterSpanU;
+    return {
+      leftU: -leftInnerU - 3 * towerHalfW,
+      rightU: rightInnerU,
+      dLeftOffset: Math.max(0, zRef * ((leftInnerU + camWorldX) / Math.max(1, cx)) - zNear),
+      dRightOffset: Math.max(0, zRef * ((rightInnerU - camWorldX) / Math.max(1, cx)) - zNear),
+    };
+  };
 
   lightsLaneState.scrollPhase += (dtSec * pxPerSec) / rowH;
   const active = demoControls.isLightsEnabled && dualsense.isConnected;
@@ -1252,155 +1468,383 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
     lightsLaneState.rowOffset += 1;
     const pend = lightsLaneState.pending;
     const cur = lightsLaneState.current;
-    const snap = active || pend.hasSample
-      ? {
-          r: pend.hasSample ? pend.r : cur.rgb[0],
-          g: pend.hasSample ? pend.g : cur.rgb[1],
-          b: pend.hasSample ? pend.b : cur.rgb[2],
-          p: pend.hasSample ? [...pend.p] : [...cur.playerLights],
-          mute: pend.hasSample ? pend.mute : cur.muteLight,
-        }
-      : { r: 0, g: 0, b: 0, p: [0, 0, 0, 0, 0], mute: 0 };
+    let snap;
+    if (active || pend.hasSample) {
+      const sr = pend.hasSample ? pend.r : cur.rgb[0];
+      const sg = pend.hasSample ? pend.g : cur.rgb[1];
+      const sb = pend.hasSample ? pend.b : cur.rgb[2];
+      const sInt = pend.hasSample ? pend.intensity : cur.intensity;
+      const hasSnapPlacement = pend.leftU !== null && pend.dLeftOffset !== null;
+      const snapSpawn = hasSnapPlacement
+        ? null
+        : pickScatteredTowerSpawn(resolveTowerIntensity(sInt, sr, sg, sb));
+      snap = {
+        r: sr,
+        g: sg,
+        b: sb,
+        intensity: sInt,
+        p: pend.hasSample ? [...pend.p] : [...cur.playerLights],
+        mute: pend.hasSample ? pend.mute : cur.muteLight,
+        leftU: hasSnapPlacement ? pend.leftU : snapSpawn.leftU,
+        rightU: hasSnapPlacement ? pend.rightU : snapSpawn.rightU,
+        dLeftOffset: hasSnapPlacement ? pend.dLeftOffset : snapSpawn.dLeftOffset,
+        dRightOffset: hasSnapPlacement ? pend.dRightOffset : snapSpawn.dRightOffset,
+      };
+    } else {
+      snap = {
+        r: 0, g: 0, b: 0, intensity: 0, p: [0, 0, 0, 0, 0], mute: 0,
+        leftU: null, rightU: null, dLeftOffset: null, dRightOffset: null,
+      };
+    }
 
     lightsLaneState.history.unshift(snap);
     if (lightsLaneState.history.length > LIGHTS_LANE_MAX_HISTORY) {
       lightsLaneState.history.length = LIGHTS_LANE_MAX_HISTORY;
     }
-    // Seed next interval with live state (latches held-on LEDs; clears transient spikes that already ended)
+    // Seed next interval with live state; defer tower placement until lit so intensity sets its distance
     pend.r = active ? cur.rgb[0] : 0;
     pend.g = active ? cur.rgb[1] : 0;
     pend.b = active ? cur.rgb[2] : 0;
     pend.rgbMag = pend.r + pend.g + pend.b;
+    pend.intensity = active ? cur.intensity : 0;
     for (let i = 0; i < 5; i++) pend.p[i] = active ? cur.playerLights[i] : 0;
     pend.mute = active ? cur.muteLight : 0;
     pend.hasSample = active;
+    if (pend.r > 2 || pend.g > 2 || pend.b > 2) {
+      const nextSpawn = pickScatteredTowerSpawn(resolveTowerIntensity(pend.intensity, pend.r, pend.g, pend.b));
+      pend.leftU = nextSpawn.leftU;
+      pend.rightU = nextSpawn.rightU;
+      pend.dLeftOffset = nextSpawn.dLeftOffset;
+      pend.dRightOffset = nextSpawn.dRightOffset;
+    } else {
+      pend.leftU = null;
+      pend.rightU = null;
+      pend.dLeftOffset = null;
+      pend.dRightOffset = null;
+    }
     steps++;
   }
   if (lightsLaneState.scrollPhase >= 1) {
     lightsLaneState.scrollPhase %= 1;
   }
 
-  // Consistent ~0.88px Euclidean gap between adjacent tessellated triangles
+  // Freeze pending row's tower placement on its first lit frame using its real intensity
+  if (active && (lightsLaneState.pending.leftU === null || lightsLaneState.pending.dLeftOffset === null)) {
+    const pend = lightsLaneState.pending;
+    const cur = lightsLaneState.current;
+    const pr = pend.hasSample ? pend.r : cur.rgb[0];
+    const pg = pend.hasSample ? pend.g : cur.rgb[1];
+    const pb = pend.hasSample ? pend.b : cur.rgb[2];
+    if (pr > 2 || pg > 2 || pb > 2) {
+      const pInt = pend.hasSample ? pend.intensity : cur.intensity;
+      const initSpawn = pickScatteredTowerSpawn(resolveTowerIntensity(pInt, pr, pg, pb));
+      pend.leftU = initSpawn.leftU;
+      pend.rightU = initSpawn.rightU;
+      pend.dLeftOffset = initSpawn.dLeftOffset;
+      pend.dRightOffset = initSpawn.dRightOffset;
+    }
+  }
+
+  const projectX = (u, d) => {
+    const z = zNear + d;
+    return cx + (u - camWorldX) * (zRef / (z < minProjZ ? minProjZ : z));
+  };
+  const projectY = (_u, d, yH = 0) => {
+    const z = zNear + d;
+    const safeZ = z < minProjZ ? minProjZ : z;
+    return yHorizon + (camWorldH - yH) * (zRef / safeZ);
+  };
+
+  // Consistent ~0.88px foreground Euclidean gap in highway space (shrinks naturally under perspective)
   const shrink = Math.max(0.84, Math.min(0.92, 1 - (1.5 * 0.88) / rowH));
   const scrollPx = lightsLaneState.scrollPhase * rowH;
-  const visibleRows = Math.ceil(height / rowH) + 2;
+  const maxRows = Math.min(
+    lightsLaneState.history.length + 1,
+    Math.ceil((maxDist + rowH) / rowH) + 1
+  );
 
-  const stepX = 2 * halfW + gap;
-  const lane0X = startX;
-  const lane1X = startX + stepX;
-  const lane2X = startX + stepX * 2;
-  const lane3MuteX = startX + stepX * 3;
-  const lane3P3X = lane3MuteX + halfW;
-  const lane4X = lane3MuteX + 4 * halfW + gap;
-  const lane5X = lane4X + stepX;
-  const lane6X = lane5X + stepX;
-  const playerLaneXs = [lane1X, lane2X, lane3P3X, lane4X, lane5X];
+  const drawProjectedTri = (u0, d0, u1, d1, u2, d2, fillStyle) => {
+    const cu = (u0 + u1 + u2) / 3;
+    const cd = (d0 + d1 + d2) / 3;
+    const iu0 = cu + (u0 - cu) * shrink;
+    const id0 = cd + (d0 - cd) * shrink;
+    const iu1 = cu + (u1 - cu) * shrink;
+    const id1 = cd + (d1 - cd) * shrink;
+    const iu2 = cu + (u2 - cu) * shrink;
+    const id2 = cd + (d2 - cd) * shrink;
 
-  const drawZigzagStrip = (x0, yTop, yBot, numTris, slantRight, fillUp, fillDown, stroke) => {
+    ctx.beginPath();
+    ctx.moveTo(projectX(iu0, id0), projectY(iu0, id0));
+    ctx.lineTo(projectX(iu1, id1), projectY(iu1, id1));
+    ctx.lineTo(projectX(iu2, id2), projectY(iu2, id2));
+    ctx.closePath();
+    ctx.fillStyle = fillStyle;
+    ctx.fill();
+  };
+
+  const drawZigzagStrip = (u0, dFar, dNear, numTris, slantRight, fillUp, fillDown) => {
     for (let k = 0; k < numTris; k++) {
       const pointsUp = slantRight ? (k & 1) === 0 : (k & 1) === 1;
-      let ax, ay, bx, by, cx, cy;
       if (pointsUp) {
-        ax = x0 + (k + 1) * halfW; ay = yTop;
-        bx = x0 + k * halfW; by = yBot;
-        cx = x0 + (k + 2) * halfW; cy = yBot;
+        drawProjectedTri(
+          u0 + (k + 1) * halfW, dFar,
+          u0 + k * halfW, dNear,
+          u0 + (k + 2) * halfW, dNear,
+          fillUp
+        );
       } else {
-        ax = x0 + k * halfW; ay = yTop;
-        bx = x0 + (k + 2) * halfW; by = yTop;
-        cx = x0 + (k + 1) * halfW; cy = yBot;
+        drawProjectedTri(
+          u0 + k * halfW, dFar,
+          u0 + (k + 2) * halfW, dFar,
+          u0 + (k + 1) * halfW, dNear,
+          fillDown
+        );
       }
-      drawInsetEquilateralTri(ctx, ax, ay, bx, by, cx, cy, shrink, pointsUp ? fillUp : fillDown, stroke, 0.35);
     }
   };
 
+  const drawLightbarTowerPrism = (u0, d0, u1, d1, u2, d2, towerH, rawInt, lr, lg, lb, pointsUp, fadeAlpha) => {
+    const cu = (u0 + u1 + u2) / 3;
+    const cd = (d0 + d1 + d2) / 3;
+    const iu0 = cu + (u0 - cu) * shrink;
+    const id0 = cd + (d0 - cd) * shrink;
+    const iu1 = cu + (u1 - cu) * shrink;
+    const id1 = cd + (d1 - cd) * shrink;
+    const iu2 = cu + (u2 - cu) * shrink;
+    const id2 = cd + (d2 - cd) * shrink;
+
+    if (zNear + Math.max(id0, id1, id2) <= minProjZ) return;
+
+    const bu = [iu0, iu1, iu2];
+    const bd = [id0, id1, id2];
+    const bx = [projectX(iu0, id0), projectX(iu1, id1), projectX(iu2, id2)];
+    const by = [projectY(iu0, id0, 0), projectY(iu1, id1, 0), projectY(iu2, id2, 0)];
+    const ty = [projectY(iu0, id0, towerH), projectY(iu1, id1, towerH), projectY(iu2, id2, towerH)];
+
+    const wallAlpha = (0.94 * fadeAlpha).toFixed(3);
+    // Draw only front-facing vertical diffuser walls using CW outward normal in (u, d)
+    for (let e = 0; e < 3; e++) {
+      const n = (e + 1) % 3;
+      const p0u = bu[e];
+      const p0d = bd[e];
+      const p1u = bu[n];
+      const p1d = bd[n];
+      const nu = -(p1d - p0d);
+      const nd = p1u - p0u;
+      const midU = (p0u + p1u) * 0.5;
+      const midD = (p0d + p1d) * 0.5;
+      if (nu * (camWorldX - midU) + nd * (-zNear - midD) <= 0) continue;
+
+      const nLen = Math.hypot(nu, nd) || 1;
+      const nx = nu / nLen;
+      const nz = nd / nLen;
+      const lightDot = Math.max(0, Math.min(1, 0.5 + 0.5 * (nx * 0.45 - nz * 0.89)));
+      const shade = 0.66 + 0.34 * lightDot;
+      const coreLift = (10 + 34 * rawInt) * (0.55 + 0.45 * lightDot);
+      const wr = Math.min(255, Math.round(lr * shade + coreLift));
+      const wg = Math.min(255, Math.round(lg * shade + coreLift));
+      const wb = Math.min(255, Math.round(lb * shade + coreLift));
+
+      ctx.beginPath();
+      ctx.moveTo(bx[e], by[e]);
+      ctx.lineTo(bx[n], by[n]);
+      ctx.lineTo(bx[n], ty[n]);
+      ctx.lineTo(bx[e], ty[e]);
+      ctx.closePath();
+      ctx.fillStyle = `rgba(${wr}, ${wg}, ${wb}, ${wallAlpha})`;
+      ctx.fill();
+    }
+
+    // Draw luminous roof cap only when the camera is above the tower top
+    if (camWorldH > towerH) {
+      const capLift = (pointsUp ? 26 : 16) + 28 * rawInt;
+      const cr = Math.min(255, Math.round(lr + capLift));
+      const cg = Math.min(255, Math.round(lg + capLift));
+      const cb = Math.min(255, Math.round(lb + capLift));
+      ctx.beginPath();
+      ctx.moveTo(bx[0], ty[0]);
+      ctx.lineTo(bx[1], ty[1]);
+      ctx.lineTo(bx[2], ty[2]);
+      ctx.closePath();
+      ctx.fillStyle = `rgba(${cr}, ${cg}, ${cb}, ${(0.98 * fadeAlpha).toFixed(3)})`;
+      ctx.fill();
+    }
+  };
+
+  const drawLightbarTowerStrip = (u0, dFar, dNear, slantRight, towerH, rawInt, lr, lg, lb, fadeAlpha) => {
+    // Draw farther-centroid ▼ triangle first, then nearer-centroid ▲ triangle for exact far-to-near occlusion
+    const firstK = slantRight ? 1 : 0;
+    const secondK = slantRight ? 0 : 1;
+    for (let pass = 0; pass < 2; pass++) {
+      const k = pass === 0 ? firstK : secondK;
+      const pointsUp = slantRight ? (k & 1) === 0 : (k & 1) === 1;
+      if (pointsUp) {
+        drawLightbarTowerPrism(
+          u0 + (k + 1) * towerHalfW, dFar,
+          u0 + (k + 2) * towerHalfW, dNear,
+          u0 + k * towerHalfW, dNear,
+          towerH, rawInt, lr, lg, lb, true, fadeAlpha
+        );
+      } else {
+        drawLightbarTowerPrism(
+          u0 + k * towerHalfW, dFar,
+          u0 + (k + 2) * towerHalfW, dFar,
+          u0 + (k + 1) * towerHalfW, dNear,
+          towerH, rawInt, lr, lg, lb, false, fadeAlpha
+        );
+      }
+    }
+  };
+
+  const getRowSample = (r) => {
+    if (r === 0) {
+      return active
+        ? {
+            r: lightsLaneState.pending.hasSample ? lightsLaneState.pending.r : lightsLaneState.current.rgb[0],
+            g: lightsLaneState.pending.hasSample ? lightsLaneState.pending.g : lightsLaneState.current.rgb[1],
+            b: lightsLaneState.pending.hasSample ? lightsLaneState.pending.b : lightsLaneState.current.rgb[2],
+            intensity: lightsLaneState.pending.hasSample ? lightsLaneState.pending.intensity : lightsLaneState.current.intensity,
+            p: lightsLaneState.pending.hasSample ? lightsLaneState.pending.p : lightsLaneState.current.playerLights,
+            mute: lightsLaneState.pending.hasSample ? lightsLaneState.pending.mute : lightsLaneState.current.muteLight,
+            leftU: lightsLaneState.pending.leftU,
+            rightU: lightsLaneState.pending.rightU,
+            dLeftOffset: lightsLaneState.pending.dLeftOffset,
+            dRightOffset: lightsLaneState.pending.dRightOffset,
+          }
+        : null;
+    }
+    return lightsLaneState.history[r - 1] || null;
+  };
+
   let drewAnyLit = false;
-  for (let r = 0; r < visibleRows; r++) {
-    const yBot = height + rowH - scrollPx - r * rowH;
-    const yTop = yBot - rowH;
-    if (yBot < -rowH || yTop > height + rowH) continue;
+
+  // Pass 1: Central road (Mute LED borders + Player LEDs 1..5), drawn far-to-near from the bottom edge
+  for (let r = maxRows - 1; r >= 0; r--) {
+    const dNear = (r - 1) * rowH + scrollPx;
+    const dFar = r * rowH + scrollPx;
+    const rowCenterD = (r - 0.5) * rowH + scrollPx;
+    const ageSec = Math.max(0, rowCenterD / pxPerSec);
+    if (ageSec >= LIGHTS_LANE_FADE_SEC) continue;
+
+    // Smooth ~6s horizon fade-out (vivid through foreground/midground, easing smoothly to 0 at 6.0s)
+    const ageFrac = ageSec / LIGHTS_LANE_FADE_SEC;
+    const fadeT = Math.max(0, Math.min(1, (ageFrac - 0.50) / 0.50));
+    const fadeAlpha = 1 - fadeT * fadeT * (3 - 2 * fadeT);
+    if (fadeAlpha <= 0.01) continue;
+
+    const sample = getRowSample(r);
+    if (!sample) continue;
 
     const rowId = lightsLaneState.rowOffset - r;
     const slantRight = (rowId & 1) === 0;
-    const sample = r === 0
-      ? (active
-          ? {
-              r: lightsLaneState.pending.hasSample ? lightsLaneState.pending.r : lightsLaneState.current.rgb[0],
-              g: lightsLaneState.pending.hasSample ? lightsLaneState.pending.g : lightsLaneState.current.rgb[1],
-              b: lightsLaneState.pending.hasSample ? lightsLaneState.pending.b : lightsLaneState.current.rgb[2],
-              p: lightsLaneState.pending.hasSample ? lightsLaneState.pending.p : lightsLaneState.current.playerLights,
-              mute: lightsLaneState.pending.hasSample ? lightsLaneState.pending.mute : lightsLaneState.current.muteLight,
-            }
-          : null)
-      : lightsLaneState.history[r - 1] || null;
-    if (!sample) continue;
 
-    // 1. Lightbar lanes (Lane 0 left & Lane 6 right — symmetric mirror), drawn only when lit
-    const hasRgb = sample.r > 2 || sample.g > 2 || sample.b > 2;
-    if (hasRgb) {
-      drewAnyLit = true;
-      const lr = Math.min(255, Math.round(sample.r * 1.15));
-      const lg = Math.min(255, Math.round(sample.g * 1.15));
-      const lb = Math.min(255, Math.round(sample.b * 1.15));
-      const lbUp = `rgba(${Math.min(255, Math.round(lr * 1.08))}, ${Math.min(255, Math.round(lg * 1.08))}, ${Math.min(255, Math.round(lb * 1.08))}, 0.94)`;
-      const lbDown = `rgba(${Math.round(lr * 0.82)}, ${Math.round(lg * 0.82)}, ${Math.round(lb * 0.82)}, 0.92)`;
-      drawZigzagStrip(lane0X, yTop, yBot, 2, slantRight, lbUp, lbDown, null);
-      drawZigzagStrip(lane6X, yTop, yBot, 2, slantRight, lbUp, lbDown, null);
-    }
-
-    // 2. Center Lane borders: Mute LED drawn strictly as left & right 60° zigzag strips flanking Player LED 3
+    // 1. Mute LED lanes: proper 1-triangle-wide strips centered symmetrically between P2|P3 and P3|P4
     if (sample.mute) {
       drewAnyLit = true;
-      const muteFill = slantRight ? 'rgba(255, 168, 38, 0.96)' : 'rgba(224, 118, 0, 0.94)';
-      const borderW = halfW * 0.88;
-      const borderGap = halfW * 0.12;
-      const drawMuteBorderStrip = (xTopLeft, xBotLeft) => {
-        const cx = (xTopLeft + xTopLeft + borderW + xBotLeft + xBotLeft + borderW) * 0.25;
-        const cy = (yTop + yBot) * 0.5;
-        const pts = [
-          [xTopLeft, yTop],
-          [xTopLeft + borderW, yTop],
-          [xBotLeft + borderW, yBot],
-          [xBotLeft, yBot],
-        ];
-        ctx.beginPath();
-        ctx.moveTo(cx + (pts[0][0] - cx) * shrink, cy + (pts[0][1] - cy) * shrink);
-        for (let i = 1; i < 4; i++) {
-          ctx.lineTo(cx + (pts[i][0] - cx) * shrink, cy + (pts[i][1] - cy) * shrink);
-        }
-        ctx.closePath();
-        ctx.fillStyle = muteFill;
-        ctx.fill();
-      };
-
-      const p3TopLeft = slantRight ? lane3P3X + halfW : lane3P3X;
-      const p3BotLeft = slantRight ? lane3P3X : lane3P3X + halfW;
-      // Left border strip immediately left of Player 3
-      drawMuteBorderStrip(p3TopLeft - borderGap - borderW, p3BotLeft - borderGap - borderW);
-      // Right border strip immediately right of Player 3
-      drawMuteBorderStrip(p3TopLeft + 2 * halfW + borderGap, p3BotLeft + 2 * halfW + borderGap);
+      const muteUp = `rgba(255, 204, 78, ${(0.98 * fadeAlpha).toFixed(3)})`;
+      const muteDown = `rgba(255, 146, 22, ${(0.96 * fadeAlpha).toFixed(3)})`;
+      drawZigzagStrip(muteLeftU, dFar, dNear, MUTE_LANE_TRIS, slantRight, muteUp, muteDown);
+      drawZigzagStrip(muteRightU, dFar, dNear, MUTE_LANE_TRIS, slantRight, muteUp, muteDown);
     }
 
-    // 3. Player LED lanes 1, 2, 3 (drawn OVER Mute LED), 4, 5 — drawn only when lit
+    // 2. Player LED lanes 1, 2, 3 (drawn OVER Mute LED), 4, 5 — emissive ice-white micro-LEDs (3 triangles wide)
+    const plUp = `rgba(255, 255, 255, ${(0.99 * fadeAlpha).toFixed(3)})`;
+    const plDown = `rgba(218, 240, 255, ${(0.96 * fadeAlpha).toFixed(3)})`;
     for (let i = 0; i < 5; i++) {
       if (!sample.p[i]) continue;
       drewAnyLit = true;
-      drawZigzagStrip(
-        playerLaneXs[i],
-        yTop,
-        yBot,
-        2,
-        slantRight,
-        'rgba(244, 250, 255, 0.98)',
-        'rgba(196, 224, 252, 0.95)',
-        null
-      );
+      drawZigzagStrip(playerLaneUs[i], dFar, dNear, PLAYER_LANE_TRIS, slantRight, plUp, plDown);
     }
+  }
+
+  // Pass 2: Wide flanking Lightbar towers — each tower stays permanently anchored at its spawn-time depth offset
+  //         and is depth-sorted far-to-near so camera movement never shifts placed towers or breaks occlusion
+  const drawList = lightsLaneState.towerDrawList;
+  let towerCount = 0;
+  const pushTower = (u0, dFar, dNear, slantRight, towerH, rawInt, lr, lg, lb, fadeAlpha) => {
+    let item = drawList[towerCount];
+    if (!item) {
+      item = { u0: 0, dFar: 0, dNear: 0, slantRight: false, towerH: 0, rawInt: 0, lr: 0, lg: 0, lb: 0, fadeAlpha: 0 };
+      drawList[towerCount] = item;
+    }
+    item.u0 = u0;
+    item.dFar = dFar;
+    item.dNear = dNear;
+    item.slantRight = slantRight;
+    item.towerH = towerH;
+    item.rawInt = rawInt;
+    item.lr = lr;
+    item.lg = lg;
+    item.lb = lb;
+    item.fadeAlpha = fadeAlpha;
+    towerCount++;
+  };
+
+  for (let r = maxRows - 1; r >= 0; r--) {
+    const rowCenterD = (r - 0.5) * rowH + scrollPx;
+    const ageSec = Math.max(0, rowCenterD / pxPerSec);
+    if (ageSec >= LIGHTS_LANE_FADE_SEC) continue;
+
+    const ageFrac = ageSec / LIGHTS_LANE_FADE_SEC;
+    const fadeT = Math.max(0, Math.min(1, (ageFrac - 0.50) / 0.50));
+    const fadeAlpha = 1 - fadeT * fadeT * (3 - 2 * fadeT);
+    if (fadeAlpha <= 0.01) continue;
+
+    const sample = getRowSample(r);
+    if (!sample) continue;
+    const hasRgb = sample.r > 2 || sample.g > 2 || sample.b > 2;
+    if (!hasRgb) continue;
+
+    drewAnyLit = true;
+    const leftU = typeof sample.leftU === 'number' ? sample.leftU : (-minLeftInnerU - 3 * towerHalfW);
+    const rightU = typeof sample.rightU === 'number' ? sample.rightU : minRightInnerU;
+    const leftOff = typeof sample.dLeftOffset === 'number'
+      ? sample.dLeftOffset
+      : Math.max(0, zRef * ((minLeftInnerU + camWorldX) / Math.max(1, cx)) - zNear);
+    const rightOff = typeof sample.dRightOffset === 'number'
+      ? sample.dRightOffset
+      : Math.max(0, zRef * ((minRightInnerU - camWorldX) / Math.max(1, cx)) - zNear);
+    const dLeftNear = (r - 1) * rowH + scrollPx + leftOff;
+    const dLeftFar = r * rowH + scrollPx + leftOff;
+    const dRightNear = (r - 1) * rowH + scrollPx + rightOff;
+    const dRightFar = r * rowH + scrollPx + rightOff;
+    const rowId = lightsLaneState.rowOffset - r;
+    const slantRight = (rowId & 1) === 0;
+    const lr = Math.min(255, Math.round(sample.r * 1.15));
+    const lg = Math.min(255, Math.round(sample.g * 1.15));
+    const lb = Math.min(255, Math.round(sample.b * 1.15));
+    const rawInt = resolveTowerIntensity(sample.intensity, sample.r, sample.g, sample.b);
+    const towerH = Math.max(1.5, Math.pow(rawInt, 0.9) * maxTowerH);
+    pushTower(leftU, dLeftFar, dLeftNear, slantRight, towerH, rawInt, lr, lg, lb, fadeAlpha);
+    pushTower(rightU, dRightFar, dRightNear, slantRight, towerH, rawInt, lr, lg, lb, fadeAlpha);
+  }
+
+  // Insertion sort active slice far-to-near (nearly sorted already -> O(n) with zero allocations)
+  for (let i = 1; i < towerCount; i++) {
+    const cur = drawList[i];
+    const curD = cur.dFar;
+    let j = i - 1;
+    while (j >= 0 && drawList[j].dFar < curD) {
+      drawList[j + 1] = drawList[j];
+      j--;
+    }
+    drawList[j + 1] = cur;
+  }
+
+  for (let i = 0; i < towerCount; i++) {
+    const t = drawList[i];
+    drawLightbarTowerStrip(t.u0, t.dFar, t.dNear, t.slantRight, t.towerH, t.rawInt, t.lr, t.lg, t.lb, t.fadeAlpha);
+  }
+
+  if (drewAnyLit) {
+    applyLightsEmissiveBloom(ctx, lightsLaneCanvas, width, height);
   }
 
   ctx.restore();
   if (!drewAnyLit && !hasLightsLaneActivity()) {
     lightsLaneState.clearedWhileIdle = true;
     lightsLaneState.lastFrameMs = 0;
+    lightsHighwayCamera.lastFrameMs = 0;
   } else {
     lightsLaneState.clearedWhileIdle = false;
   }
@@ -1432,15 +1876,34 @@ function syncLightsLaneLoop() {
 
 function applyDualSenseLights(energy) {
   const nowMs = performance.now();
-  const isBeatBlink = isAudioStreaming && lastBeatBlinkMs > 0 && (nowMs - lastBeatBlinkMs) < 110;
-  const isDownbeatBlink = isAudioStreaming && lastDownbeatBlinkMs > 0 && (nowMs - lastDownbeatBlinkMs) < 130;
+  const beatRemainMs = isAudioStreaming && lastBeatBlinkMs > 0 ? 110 - (nowMs - lastBeatBlinkMs) : 0;
+  const downbeatRemainMs = isAudioStreaming && lastDownbeatBlinkMs > 0 ? 130 - (nowMs - lastDownbeatBlinkMs) : 0;
+  const isBeatBlink = beatRemainMs > 0;
+  const isDownbeatBlink = downbeatRemainMs > 0;
   const isMuted = !dualsense.controls.isSoundEnabled && !dualsense.controls.isHapticsEnabled;
   const measurePhase = getMeasurePhase(nowMs);
   const lights = computeLightsFromEnergy(energy, isLowBattery, isBeatBlink, isDownbeatBlink, isMuted, measurePhase);
+  const rawIntensity = Math.max(0, Math.min(1, (energy || 0) / 10));
+  const lightbarIntensity = isDownbeatBlink ? Math.max(rawIntensity, 0.92) : rawIntensity;
   dualsense.setLights(lights);
-  recordLightsLaneSample(lights);
+  recordLightsLaneSample(lights, lightbarIntensity);
   if (orientationVisualizer) {
     orientationVisualizer.updateLights(lights);
+  }
+
+  // Always schedule an expiration refresh so mute/downbeat blinks never stay stuck ON if audio pauses or goes silent
+  if (beatBlinkOffTimer !== null) {
+    clearTimeout(beatBlinkOffTimer);
+    beatBlinkOffTimer = null;
+  }
+  if (isBeatBlink || isDownbeatBlink) {
+    const nextRefreshMs = Math.ceil(Math.max(beatRemainMs, downbeatRemainMs)) + 12;
+    beatBlinkOffTimer = setTimeout(() => {
+      beatBlinkOffTimer = null;
+      if (demoControls.isLightsEnabled && dualsense.isConnected) {
+        applyDualSenseLights(lastEnergySample);
+      }
+    }, nextRefreshMs);
   }
 }
 
@@ -1686,10 +2149,17 @@ function teardownMasterAudioGraph() {
   lastBeatBlinkMs = 0;
   lastDownbeatBlinkMs = 0;
   lastEnergySample = 0;
+  if (beatBlinkOffTimer !== null) {
+    clearTimeout(beatBlinkOffTimer);
+    beatBlinkOffTimer = null;
+  }
   measurePhaseState.lastBeatMs = 0;
   measurePhaseState.beatInMeasure = 0;
   measurePhaseState.beatsSinceDownbeat = 0;
   if (beatWorker) beatWorker.postMessage({ action: 'reset' });
+  if (demoControls.isLightsEnabled && dualsense.isConnected) {
+    applyDualSenseLights(0);
+  }
   stopVisualizerLoop();
 }
 
@@ -1890,6 +2360,12 @@ function notifyBrandLogoBeat(nowMs) {
   syncBrandLogoCoastLoop();
 }
 
+function syncColorScrollPhase() {
+  const phase = brandLogoScrollState.scrollPhase;
+  if (waterfallVisualizer) waterfallVisualizer.setColorScrollPhase(phase);
+  if (orientationVisualizer) orientationVisualizer.setColorScrollPhase(phase);
+}
+
 function stepBrandLogoScroll(nowMs) {
   const s = brandLogoScrollState;
   const dt = s.lastFrameMs > 0 ? Math.max(0, Math.min(0.05, (nowMs - s.lastFrameMs) / 1000)) : 0;
@@ -1912,6 +2388,7 @@ function stepBrandLogoScroll(nowMs) {
       return false;
     }
     s.scrollPhase = (s.scrollPhase + s.smoothedRate * dt) % 1;
+    syncColorScrollPhase();
   }
 
   return s.hasBeatLock || s.smoothedRate > BRAND_LOGO_STOP_EPS;
@@ -1947,10 +2424,10 @@ function ensureBrandLogoLayout() {
   const rows = 7;
   const letterGapCols = 2;
 
-  const triW = 9.2;
+  const triW = 13.4; // triH ≈ 11.6px, closely matching TRI_CONTROL_ROW_H (12px) and UI tessellated triangles
   const halfW = triW * 0.5;
   const triH = triW * 0.8660254;
-  const padX = 12;
+  const padX = 14;
   const padY = 6;
 
   // Build raw triangle coordinates in italic lattice space (even baseCol keeps ▲▼ stems straight)
@@ -1998,10 +2475,10 @@ function ensureBrandLogoLayout() {
       x2 = sx + halfW; y2 = sy + triH;
     }
 
-    // Distinct centroid inset (~0.7px gap) matching the unified tessellated triangle style
+    // Unified ~0.88px Euclidean gap between adjacent tessellated triangles across the UI
     const cx = (x0 + x1 + x2) / 3;
     const cy = (y0 + y1 + y2) / 3;
-    const shrink = 0.87;
+    const shrink = 1 - (1.5 * TRI_ADJACENT_GAP_PX) / triH;
     const p0x = cx + (x0 - cx) * shrink;
     const p0y = cy + (y0 - cy) * shrink;
     const p1x = cx + (x1 - cx) * shrink;
@@ -3764,6 +4241,12 @@ function startVisualizerLoop() {
     visualizerLoopId = requestAnimationFrame(loop);
     try {
       perfHud.measure('visualizer.loop', () => {
+        if (brandLogoScrollState.hasBeatLock || brandLogoScrollState.smoothedRate > BRAND_LOGO_STOP_EPS) {
+          perfHud.measure('logo.draw', () => {
+            stepBrandLogoScroll(performance.now());
+            drawBrandLogo();
+          });
+        }
         const currentEnergy = intensityHistory.length > 0 ? intensityHistory[intensityHistory.length - 1] : 0;
         if (waterfallVisualizer) {
           perfHud.measure('waterfall.render', () => {
@@ -3789,12 +4272,6 @@ function startVisualizerLoop() {
         if (dualsense.isConnected) {
           perfHud.measure('lights.draw', () => {
             drawLightsLaneDisplay(performance.now());
-          });
-        }
-        if (brandLogoScrollState.hasBeatLock || brandLogoScrollState.smoothedRate > BRAND_LOGO_STOP_EPS) {
-          perfHud.measure('logo.draw', () => {
-            stepBrandLogoScroll(performance.now());
-            drawBrandLogo();
           });
         }
       });
@@ -4317,15 +4794,32 @@ async function toggleCaptureSystemAudio() {
 
     haptics.trigger('click');
     try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: true,
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-          suppressLocalAudioPlayback: true,
-        },
-      });
+      let stream;
+      isCapturePermissionPromptOpen = true;
+      postCaptureFocusGrace = false;
+      capturePermissionSettledAt = -1e9;
+      simulatedCursor.resetGamepadState();
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            suppressLocalAudioPlayback: true,
+          },
+        });
+      } finally {
+        isCapturePermissionPromptOpen = false;
+        capturePermissionSettledAt = performance.now();
+        if (document.visibilityState === 'visible') {
+          try { window.focus(); } catch {}
+          if (!document.hasFocus()) {
+            postCaptureFocusGrace = true;
+            isWindowBlurred = false;
+          }
+        }
+      }
 
       const audioTracks = stream.getAudioTracks();
       if (audioTracks.length === 0) {
@@ -4524,7 +5018,7 @@ dualsense.addEventListener('keydown', (e) => {
     return;
   }
   if (!(key in OOT_3D_OCARINA_BUTTONS)) return;
-  if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
+  if (!isGamepadActiveForPage()) return;
   if (isCreateHeld) {
     if (activePianoMidi !== null) {
       ocarinaButtonMap[key] = activePianoMidi;
@@ -4553,17 +5047,35 @@ dualsense.addEventListener('keyup', (e) => {
 });
 
 window.addEventListener('blur', () => {
+  if (
+    !isCapturePermissionPromptOpen &&
+    document.visibilityState === 'visible' &&
+    performance.now() - capturePermissionSettledAt <= 1500
+  ) {
+    postCaptureFocusGrace = true;
+    isWindowBlurred = false;
+    return;
+  }
   isWindowBlurred = true;
+  postCaptureFocusGrace = false;
   isCreateHeld = false;
+  lightsHighwayCamera.steerX = 0;
+  lightsHighwayCamera.steerY = 0;
   ocarinaSynth.stopAll();
   resetDrumTriggerState();
 });
 window.addEventListener('focus', () => {
   isWindowBlurred = false;
+  postCaptureFocusGrace = false;
+  capturePermissionSettledAt = -1e9;
 });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') {
+    postCaptureFocusGrace = false;
+    capturePermissionSettledAt = -1e9;
     isCreateHeld = false;
+    lightsHighwayCamera.steerX = 0;
+    lightsHighwayCamera.steerY = 0;
     ocarinaSynth.stopAll();
     resetDrumTriggerState();
   } else {
@@ -4776,6 +5288,8 @@ function updateAudioTargetButtons(target, { animate = true } = {}) {
 
 /** @type {WeakMap<HTMLInputElement, boolean>} */
 const triSliderHoverState = new WeakMap();
+/** @type {WeakMap<HTMLInputElement, any>} */
+const triSliderState = new WeakMap();
 
 function getSliderCanvasForInput(input) {
   if (input === volumeSlider) return volumeSliderCanvas;
@@ -4783,26 +5297,7 @@ function getSliderCanvasForInput(input) {
   return null;
 }
 
-function drawTriSlider(input) {
-  if (!(input instanceof HTMLInputElement)) return;
-  const canvas = getSliderCanvasForInput(input);
-  const prep = prepareCanvas2D(canvas);
-  if (!prep) return;
-  const { ctx, width, height } = prep;
-
-  const min = parseFloat(input.min || '0');
-  const max = parseFloat(input.max || '100');
-  const val = parseFloat(input.value || String(min));
-  const pct = max > min ? Math.max(0, Math.min(1, (val - min) / (max - min))) : 0;
-
-  const isVolume = input === volumeSlider;
-  const tile = isVolume ? soundTile : hapticsTile;
-  const enabled = !tile || tile.classList.contains('is-enabled');
-  const hovered =
-    (Boolean(triSliderHoverState.get(input)) && !document.documentElement.classList.contains('ds-gamepad-active')) ||
-    input.classList.contains('ds-hover') ||
-    document.activeElement === input;
-
+function getTriSliderLayout(width, height) {
   const cy = height * 0.5;
   const invSin60 = 2 / Math.sqrt(3); // converts perpendicular Euclidean inset -> horizontal shift on 60° diagonal walls
   // Concentric Euclidean inset #1: outer 32px hex pill -> recessed slider tray (2.0px perpendicular on all outer walls)
@@ -4823,6 +5318,89 @@ function drawTriSlider(input) {
   const innerW = triRightX - triLeftX;
   const nCols = getHexTriCols(innerW, rowH / Math.sqrt(3), 7);
   const halfW = innerW / (nCols + 1);
+  const trackStart = triLeftX + halfW;
+  const trackEnd = triLeftX + nCols * halfW;
+  const trackLen = Math.max(1, trackEnd - trackStart);
+  // Every even column (0, 2, 4, ..., nCols - 1) is an exact ▲/▼ diamond socket matching the handle
+  const snapIntervals = Math.max(1, (nCols - 1) >> 1);
+  const snapStepPx = trackLen / snapIntervals;
+
+  return {
+    cy,
+    trayHalfH,
+    trayCapW,
+    trayLeftX,
+    trayRightX,
+    yTopTray,
+    yBotTray,
+    rowH,
+    triLeftX,
+    triRightX,
+    innerW,
+    nCols,
+    halfW,
+    trackStart,
+    trackEnd,
+    trackLen,
+    snapIntervals,
+    snapStepPx,
+  };
+}
+
+function triSliderStopToValue(min, max, stopIdx, snapIntervals) {
+  const clampedStop = Math.max(0, Math.min(snapIntervals, stopIdx));
+  return Math.max(min, Math.min(max, Math.round(min + (clampedStop / snapIntervals) * (max - min))));
+}
+
+function getTriSliderHandleLocalX(input, layout) {
+  const min = parseFloat(input.min || '0');
+  const max = parseFloat(input.max || '100');
+  const val = parseFloat(input.value || String(min));
+  const state = triSliderState.get(input);
+  if (state && state.snappedStop !== null && !state.fineMode) {
+    const stopIdx = Math.max(0, Math.min(layout.snapIntervals, state.snappedStop));
+    if (triSliderStopToValue(min, max, stopIdx, layout.snapIntervals) === Math.round(val)) {
+      return layout.trackStart + (stopIdx / layout.snapIntervals) * layout.trackLen;
+    }
+    state.snappedStop = null;
+  }
+  const pct = max > min ? Math.max(0, Math.min(1, (val - min) / (max - min))) : 0;
+  return layout.trackStart + pct * layout.trackLen;
+}
+
+function drawTriSlider(input) {
+  if (!(input instanceof HTMLInputElement)) return;
+  const canvas = getSliderCanvasForInput(input);
+  const prep = prepareCanvas2D(canvas);
+  if (!prep) return;
+  const { ctx, width, height } = prep;
+
+  const isVolume = input === volumeSlider;
+  const tile = isVolume ? soundTile : hapticsTile;
+  const enabled = !tile || tile.classList.contains('is-enabled');
+  const state = triSliderState.get(input);
+  const isDragging = Boolean(state && state.dragging);
+  const isFineDrag = Boolean(state && state.dragging && state.fineMode);
+  const hovered =
+    isDragging ||
+    (Boolean(triSliderHoverState.get(input)) && !document.documentElement.classList.contains('ds-gamepad-active')) ||
+    input.classList.contains('ds-hover') ||
+    document.activeElement === input;
+
+  const layout = getTriSliderLayout(width, height);
+  const {
+    cy,
+    trayHalfH,
+    trayCapW,
+    trayLeftX,
+    trayRightX,
+    yTopTray,
+    yBotTray,
+    rowH,
+    triLeftX,
+    nCols,
+    halfW,
+  } = layout;
   const shrink = 1 - (1.5 * TRI_ADJACENT_GAP_PX) / rowH;
 
   // Recessed 120°-capped hexagonal slider tray inset evenly inside the outer pill
@@ -4841,7 +5419,7 @@ function drawTriSlider(input) {
   ctx.stroke();
 
   // Handle center spans from column 0 center (left 120° cap) to column nCols-1 center (right 120° cap)
-  const hx = triLeftX + halfW + pct * Math.max(0, innerW - halfW * 2);
+  const hx = getTriSliderHandleLocalX(input, layout);
 
   const litUp = !enabled
     ? 'rgba(120, 136, 158, 0.78)'
@@ -4913,7 +5491,8 @@ function drawTriSlider(input) {
   }
 
   // Stacked equilateral-triangle diamond handle (▲ over ▼) nestled into the 120° lattice & tray caps
-  const handleH = Math.min(trayHalfH - 1.0, rowH * (hovered ? 1.04 : 0.98));
+  const handleScale = isFineDrag ? 0.94 : (hovered ? 1.04 : 0.98);
+  const handleH = Math.min(trayHalfH - 1.0, rowH * handleScale);
   const handleW = handleH / Math.sqrt(3);
   const handleTopFill = !enabled
     ? '#cbd5e1'
@@ -4969,9 +5548,378 @@ function drawTriSlider(input) {
   ctx.strokeStyle = hovered ? '#ffffff' : 'rgba(248, 250, 252, 0.9)';
   ctx.lineWidth = hovered ? 1.35 : 1.1;
   ctx.stroke();
+
+  // Subtle precision-mode centerline cue while broken out of triangle snap
+  if (isFineDrag) {
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(hx, cy - handleH * 0.58);
+    ctx.lineTo(hx, cy + handleH * 0.58);
+    ctx.stroke();
+  }
   ctx.restore();
 
   ctx.restore();
+}
+
+function attachTriSliderController(input) {
+  const state = {
+    dragging: false,
+    fromGamepad: false,
+    pointerId: null,
+    fineMode: false,
+    snappedStop: null,
+    dragStartVal: '',
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastY: 0,
+    lastMoveMs: 0,
+    segDir: 0,
+    segOriginX: 0,
+    segStartMs: 0,
+    pendingReversal: null,
+    recentReversals: [],
+    slowCreepDist: 0,
+    lastSnapChangeMs: 0,
+    nudgeFineUntilMs: 0,
+    nudgeLastDir: 0,
+    nudgeReversals: [],
+  };
+  triSliderState.set(input, state);
+
+  const measure = () => {
+    const canvas = getSliderCanvasForInput(input);
+    const rect = (canvas || input).getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    return { rect, layout: getTriSliderLayout(rect.width, rect.height) };
+  };
+
+  const commitValue = (nextVal, { hapticKind = 'tick' } = {}) => {
+    const min = parseFloat(input.min || '0');
+    const max = parseFloat(input.max || '100');
+    const clamped = Math.max(min, Math.min(max, Math.round(nextVal)));
+    if (String(clamped) !== input.value) {
+      input.value = String(clamped);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const now = performance.now();
+      if (hapticKind === 'detent') {
+        lastSliderTickAt = now;
+        haptics.trigger('click', { intensity: 0.55 });
+      } else if (hapticKind === 'tick' && now - lastSliderTickAt >= 28) {
+        lastSliderTickAt = now;
+        haptics.trigger('tick');
+      }
+      return true;
+    }
+    return false;
+  };
+
+  const beginDrag = (clientX, clientY, { shiftKey = false, altKey = false, pointerId = null, fromGamepad = false } = {}) => {
+    const m = measure();
+    if (!m) return;
+    const { rect, layout } = m;
+    const min = parseFloat(input.min || '0');
+    const max = parseFloat(input.max || '100');
+    const now = performance.now();
+    const localX = clientX - rect.left;
+    const curHx = getTriSliderHandleLocalX(input, layout);
+    const hitHandle = Math.abs(localX - curHx) <= Math.max(10, layout.halfW * 1.35);
+
+    state.dragging = true;
+    state.fromGamepad = Boolean(fromGamepad);
+    state.pointerId = pointerId;
+    state.fineMode = Boolean(shiftKey || altKey);
+    state.dragStartVal = input.value;
+    state.startX = clientX;
+    state.startY = clientY;
+    state.lastX = clientX;
+    state.lastY = clientY;
+    state.lastMoveMs = now;
+    state.lastSnapChangeMs = now;
+    state.segDir = 0;
+    state.segOriginX = clientX;
+    state.segStartMs = now;
+    state.pendingReversal = null;
+    state.recentReversals = [];
+    state.slowCreepDist = 0;
+
+    const rawRatio = Math.max(0, Math.min(1, (localX - layout.trackStart) / layout.trackLen));
+    if (state.fineMode) {
+      if (!hitHandle) {
+        state.snappedStop = null;
+        commitValue(min + rawRatio * (max - min), { hapticKind: 'tick' });
+      }
+    } else if (!hitHandle) {
+      const stopIdx = Math.max(0, Math.min(layout.snapIntervals, Math.round(rawRatio * layout.snapIntervals)));
+      state.snappedStop = stopIdx;
+      state.lastSnapChangeMs = now;
+      commitValue(triSliderStopToValue(min, max, stopIdx, layout.snapIntervals), { hapticKind: 'detent' });
+    }
+    drawTriSlider(input);
+  };
+
+  const moveDrag = (clientX, clientY, { shiftKey = false, altKey = false } = {}) => {
+    if (!state.dragging) return;
+    const m = measure();
+    if (!m) return;
+    const { rect, layout } = m;
+    const min = parseFloat(input.min || '0');
+    const max = parseFloat(input.max || '100');
+    const now = performance.now();
+
+    const dx = clientX - state.lastX;
+    const absDx = Math.abs(dx);
+    const dt = Math.max(1, now - state.lastMoveMs);
+    const speedPxPerSec = (absDx / dt) * 1000;
+
+    if (!state.fineMode) {
+      let breakOut = Boolean(shiftKey || altKey);
+
+      // Vertical pull-away from the slider pill unlocks precision fine scrubbing
+      if (!breakOut) {
+        const pillCenterY = rect.top + rect.height * 0.5;
+        if (Math.abs(clientY - pillCenterY) >= 22 && Math.abs(clientY - state.startY) >= 12) {
+          breakOut = true;
+        }
+      }
+
+      // Wiggle-free gesture: short back-and-forth direction reversal breaks out of magnetic snap
+      if (!breakOut && absDx >= 0.75) {
+        const dir = dx > 0 ? 1 : -1;
+        if (state.segDir === 0) {
+          state.segDir = dir;
+          state.segOriginX = state.lastX;
+          state.segStartMs = now;
+        } else if (dir !== state.segDir) {
+          const prevTravel = Math.abs(state.lastX - state.segOriginX);
+          if (prevTravel >= 2.5) {
+            state.pendingReversal = { originX: state.lastX, prevTravel, atMs: now };
+            state.recentReversals = state.recentReversals.filter((t) => now - t <= 850);
+            state.recentReversals.push(now);
+            state.segDir = dir;
+            state.segOriginX = state.lastX;
+            state.segStartMs = now;
+            if (state.recentReversals.length >= 2) {
+              breakOut = true;
+            }
+          }
+        }
+
+        if (!breakOut && state.pendingReversal) {
+          const revTravel = Math.abs(clientX - state.pendingReversal.originX);
+          const revAge = now - state.pendingReversal.atMs;
+          if (revAge <= 700 && revTravel >= 3.0 && state.pendingReversal.prevTravel <= layout.snapStepPx * 1.5) {
+            breakOut = true;
+          } else if (revAge > 700 || revTravel > layout.snapStepPx * 1.5) {
+            state.pendingReversal = null;
+          }
+        }
+      }
+
+      // Slow fine-tuning creep inside a snap cell gently breaks out into 1% mode
+      if (!breakOut) {
+        if (absDx > 0 && speedPxPerSec < 34) {
+          state.slowCreepDist += absDx;
+          const dwellMs = now - state.lastSnapChangeMs;
+          if ((dwellMs >= 260 && state.slowCreepDist >= 3.0) || (dwellMs >= 420 && state.slowCreepDist >= 1.5)) {
+            breakOut = true;
+          }
+        } else if (speedPxPerSec >= 65) {
+          state.slowCreepDist = 0;
+        }
+      }
+
+      if (breakOut) {
+        state.fineMode = true;
+        state.snappedStop = null;
+        lastSliderTickAt = now;
+        haptics.trigger('tick', { intensity: 0.85 });
+      }
+    }
+
+    state.lastX = clientX;
+    state.lastY = clientY;
+    state.lastMoveMs = now;
+
+    const rawRatio = Math.max(0, Math.min(1, (clientX - rect.left - layout.trackStart) / layout.trackLen));
+    if (state.fineMode) {
+      state.snappedStop = null;
+      const changed = commitValue(min + rawRatio * (max - min), { hapticKind: 'tick' });
+      if (!changed) drawTriSlider(input);
+    } else {
+      // If grabbing directly on a non-snapped handle, wait for a small move before snapping so fine gestures start smoothly
+      if (state.snappedStop === null && Math.abs(clientX - state.startX) < 3.5) {
+        return;
+      }
+      const exactStop = rawRatio * layout.snapIntervals;
+      let stopIdx = Math.round(exactStop);
+      if (state.snappedStop !== null && Math.abs(exactStop - state.snappedStop) < 0.58) {
+        stopIdx = state.snappedStop;
+      }
+      stopIdx = Math.max(0, Math.min(layout.snapIntervals, stopIdx));
+      if (stopIdx !== state.snappedStop) {
+        state.snappedStop = stopIdx;
+        state.lastSnapChangeMs = now;
+        state.slowCreepDist = 0;
+        const nextVal = triSliderStopToValue(min, max, stopIdx, layout.snapIntervals);
+        const changed = commitValue(nextVal, { hapticKind: 'detent' });
+        if (!changed) drawTriSlider(input);
+      }
+    }
+  };
+
+  const endDrag = () => {
+    if (!state.dragging) return;
+    const pid = state.pointerId;
+    state.dragging = false;
+    state.fromGamepad = false;
+    state.pointerId = null;
+    state.fineMode = false;
+    if (pid !== null && typeof input.releasePointerCapture === 'function') {
+      try {
+        if (input.hasPointerCapture(pid)) input.releasePointerCapture(pid);
+      } catch {}
+    }
+    if (input.value !== state.dragStartVal) {
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    drawTriSlider(input);
+  };
+
+  const nudge = (dir, { fine = false } = {}) => {
+    const m = measure();
+    const min = parseFloat(input.min || '0');
+    const max = parseFloat(input.max || '100');
+    const curVal = Math.round(parseFloat(input.value || String(min)));
+    const now = performance.now();
+
+    if (!fine) {
+      if (state.nudgeLastDir !== 0 && dir !== state.nudgeLastDir) {
+        state.nudgeReversals = state.nudgeReversals.filter((t) => now - t <= 950);
+        state.nudgeReversals.push(now);
+        if (state.nudgeReversals.length >= 2) {
+          state.nudgeFineUntilMs = now + 1600;
+          state.nudgeReversals = [];
+        }
+      }
+      state.nudgeLastDir = dir;
+    }
+
+    const useFine = fine || !m || now < state.nudgeFineUntilMs;
+    if (useFine) {
+      if (now < state.nudgeFineUntilMs) state.nudgeFineUntilMs = now + 1600;
+      state.snappedStop = null;
+      commitValue(curVal + dir, { hapticKind: 'tick' });
+      return;
+    }
+
+    const { snapIntervals } = m.layout;
+    let nextStop;
+    if (
+      state.snappedStop !== null &&
+      triSliderStopToValue(min, max, state.snappedStop, snapIntervals) === curVal
+    ) {
+      nextStop = Math.max(0, Math.min(snapIntervals, state.snappedStop + dir));
+    } else if (dir > 0) {
+      nextStop = snapIntervals;
+      for (let k = 0; k <= snapIntervals; k++) {
+        if (triSliderStopToValue(min, max, k, snapIntervals) > curVal) {
+          nextStop = k;
+          break;
+        }
+      }
+    } else {
+      nextStop = 0;
+      for (let k = snapIntervals; k >= 0; k--) {
+        if (triSliderStopToValue(min, max, k, snapIntervals) < curVal) {
+          nextStop = k;
+          break;
+        }
+      }
+    }
+    state.snappedStop = nextStop;
+    const changed = commitValue(triSliderStopToValue(min, max, nextStop, snapIntervals), { hapticKind: 'detent' });
+    if (!changed) drawTriSlider(input);
+  };
+
+  input.addEventListener('pointerdown', (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+    input.focus({ preventScroll: true });
+    if (e.isTrusted && typeof input.setPointerCapture === 'function') {
+      try { input.setPointerCapture(e.pointerId); } catch {}
+    }
+    beginDrag(e.clientX, e.clientY, {
+      shiftKey: e.shiftKey,
+      altKey: e.altKey,
+      pointerId: e.isTrusted ? e.pointerId : null,
+    });
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    if (!state.dragging || state.fromGamepad) return;
+    if (state.pointerId !== null && e.pointerId !== state.pointerId) return;
+    moveDrag(e.clientX, e.clientY, { shiftKey: e.shiftKey, altKey: e.altKey });
+  });
+
+  const handlePointerEnd = (e) => {
+    if (!state.dragging || state.fromGamepad) return;
+    if (state.pointerId !== null && e.pointerId !== state.pointerId) return;
+    endDrag();
+  };
+  window.addEventListener('pointerup', handlePointerEnd);
+  window.addEventListener('pointercancel', handlePointerEnd);
+  window.addEventListener('blur', () => {
+    if (state.dragging && !state.fromGamepad) endDrag();
+  });
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      nudge(-1, { fine: e.shiftKey || e.altKey });
+    } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      nudge(1, { fine: e.shiftKey || e.altKey });
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      state.snappedStop = 0;
+      commitValue(parseFloat(input.min || '0'), { hapticKind: 'detent' });
+      drawTriSlider(input);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      const m = measure();
+      state.snappedStop = m ? m.layout.snapIntervals : null;
+      commitValue(parseFloat(input.max || '100'), { hapticKind: 'detent' });
+      drawTriSlider(input);
+    }
+  });
+
+  input.addEventListener('blur', () => {
+    state.nudgeFineUntilMs = 0;
+    state.nudgeLastDir = 0;
+    state.nudgeReversals = [];
+  });
+
+  input._triSliderApi = {
+    getTrackGeometry() {
+      const m = measure();
+      if (!m) return null;
+      const { rect, layout } = m;
+      return {
+        trackStart: rect.left + layout.trackStart,
+        trackEnd: rect.left + layout.trackEnd,
+        trackLength: layout.trackLen,
+        centerY: rect.top + layout.cy,
+        handleClientX: rect.left + getTriSliderHandleLocalX(input, layout),
+      };
+    },
+    beginDrag: (x, y) => beginDrag(x, y, { fromGamepad: true }),
+    moveDrag: (x, y) => moveDrag(x, y),
+    endDrag: () => endDrag(),
+    nudge: (dir, opts) => nudge(dir, opts),
+  };
 }
 
 function redrawAllTriControls() {
@@ -4986,6 +5934,7 @@ function redrawAllTriControls() {
 function initTriControlObservers() {
   const sliders = [volumeSlider, hapticAmpSlider].filter((el) => el instanceof HTMLInputElement);
   for (const slider of sliders) {
+    attachTriSliderController(slider);
     slider.addEventListener('pointerenter', () => {
       triSliderHoverState.set(slider, true);
       drawTriSlider(slider);
@@ -5036,6 +5985,7 @@ dualsense.addEventListener('input', (e) => {
       orientationVisualizer.updateInput({ axes, buttons, touches, plugged });
       if (feedback) orientationVisualizer.updateFeedback(feedback);
     }
+    feedLightsLaneOrientation();
   });
 });
 
@@ -5050,9 +6000,19 @@ dualsense.addEventListener('metrics', (e) => {
       drawJitterChart();
     });
 
-    if (demoControls.isLightsEnabled && energy.length > 0) {
-      lastEnergySample = energy[energy.length - 1];
-      applyDualSenseLights(lastEnergySample);
+    if (demoControls.isLightsEnabled) {
+      if (energy.length > 0) {
+        lastEnergySample = energy[energy.length - 1];
+        applyDualSenseLights(lastEnergySample);
+      } else if (deltas.length > 0 && deltas[deltas.length - 1] === null) {
+        // Worker entered silent idle mode: clear stale energy & any lingering beat blink
+        if (lastEnergySample !== 0 || lastBeatBlinkMs > 0 || lastDownbeatBlinkMs > 0) {
+          lastEnergySample = 0;
+          lastBeatBlinkMs = 0;
+          lastDownbeatBlinkMs = 0;
+          applyDualSenseLights(0);
+        }
+      }
     }
   });
 });
@@ -5256,6 +6216,10 @@ toggleLightsBtn.addEventListener("click", () => {
   dualsense.setLightsEnabled(demoControls.isLightsEnabled);
   if (lightsTile) lightsTile.classList.toggle('is-enabled', demoControls.isLightsEnabled);
   if (!demoControls.isLightsEnabled) {
+    if (beatBlinkOffTimer !== null) {
+      clearTimeout(beatBlinkOffTimer);
+      beatBlinkOffTimer = null;
+    }
     const offLights = { rgb: [0, 0, 0], playerLights: [0, 0, 0, 0, 0], muteLight: 0 };
     recordLightsLaneSample(offLights);
     if (orientationVisualizer) {
@@ -5473,6 +6437,7 @@ document.addEventListener('change', (e) => {
 document.addEventListener('input', (e) => {
   const target = e.target;
   if (target instanceof HTMLInputElement && target.type === 'range') {
+    if (target.dataset.haptic === 'custom') return;
     const now = performance.now();
     if (now - lastSliderTickAt >= 28) {
       lastSliderTickAt = now;

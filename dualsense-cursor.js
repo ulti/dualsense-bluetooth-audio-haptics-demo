@@ -34,6 +34,7 @@ export class DualSenseCursor {
    * @param {number} [options.touchSensitivity=0.85] - Relative touchpad movement multiplier.
    * @param {number} [options.touchScrollSensitivity=1.1] - Two-finger touchpad scroll multiplier.
    * @param {boolean} [options.requireFocus=true] - Only process gamepad input when the tab is visible and focused.
+   * @param {(() => boolean) | null} [options.isFocusActive=null] - Optional custom focus predicate overriding document.hasFocus().
    * @param {import('./perf-hud.js').PerfHud | null} [options.perfHud=null]
    */
   constructor({
@@ -44,6 +45,7 @@ export class DualSenseCursor {
     touchSensitivity = 0.85,
     touchScrollSensitivity = 1.1,
     requireFocus = true,
+    isFocusActive = null,
     perfHud = null,
   } = {}) {
     this.haptics = haptics;
@@ -54,6 +56,7 @@ export class DualSenseCursor {
     this.touchSensitivity = touchSensitivity;
     this.touchScrollSensitivity = touchScrollSensitivity;
     this.requireFocus = requireFocus;
+    this.isFocusActive = typeof isFocusActive === 'function' ? isFocusActive : null;
 
     this.x = typeof window !== 'undefined' ? window.innerWidth * 0.5 : 0;
     this.y = typeof window !== 'undefined' ? window.innerHeight * 0.5 : 0;
@@ -373,6 +376,9 @@ export class DualSenseCursor {
 
   _isTabFocused() {
     if (!this.requireFocus) return true;
+    if (typeof this.isFocusActive === 'function') {
+      return Boolean(this.isFocusActive());
+    }
     if (typeof document === 'undefined') return true;
     return document.visibilityState === 'visible' && document.hasFocus();
   }
@@ -405,6 +411,9 @@ export class DualSenseCursor {
     }
     this._lastTouchId = null;
     this._twoFingerKey = null;
+    if (this._draggingRange && this._draggingRange._triSliderApi) {
+      this._draggingRange._triSliderApi.endDrag();
+    }
     this._draggingRange = null;
     if (this._draggingPointerTarget) {
       this._dispatchPointerEvent(this._draggingPointerTarget, 'pointerup');
@@ -625,9 +634,12 @@ export class DualSenseCursor {
     const step = Number.isFinite(attrStep) && attrStep > 0 ? attrStep : 1;
     const isVertical =
       input.getAttribute('aria-orientation') === 'vertical' || rect.height > rect.width * 1.5;
+    const custom = !isVertical && input._triSliderApi ? input._triSliderApi.getTrackGeometry() : null;
     const thumbHalf = Math.min(7, (isVertical ? rect.height : rect.width) * 0.25);
-    const trackStart = (isVertical ? rect.top : rect.left) + thumbHalf;
-    const trackLength = Math.max(1, (isVertical ? rect.height : rect.width) - thumbHalf * 2);
+    const trackStart = custom ? custom.trackStart : (isVertical ? rect.top : rect.left) + thumbHalf;
+    const trackLength = custom
+      ? custom.trackLength
+      : Math.max(1, (isVertical ? rect.height : rect.width) - thumbHalf * 2);
     return {
       rect,
       min,
@@ -636,10 +648,11 @@ export class DualSenseCursor {
       isVertical,
       thumbHalf,
       trackStart,
-      trackEnd: trackStart + trackLength,
+      trackEnd: custom ? custom.trackEnd : trackStart + trackLength,
       trackLength,
       centerX: rect.left + rect.width * 0.5,
-      centerY: rect.top + rect.height * 0.5,
+      centerY: custom ? custom.centerY : rect.top + rect.height * 0.5,
+      handleClientX: custom ? custom.handleClientX : null,
     };
   }
 
@@ -655,6 +668,10 @@ export class DualSenseCursor {
   }
 
   _scrubRange(input) {
+    if (input._triSliderApi) {
+      input._triSliderApi.moveDrag(this.x, this.y);
+      return;
+    }
     const geom = this._getRangeGeometry(input);
     if (geom.rect.width <= 0 || geom.rect.height <= 0) return;
     const coord = geom.isVertical ? this.y : this.x;
@@ -770,7 +787,9 @@ export class DualSenseCursor {
     const val = parseFloat(input.value || String(geom.min));
     const ratio =
       geom.max > geom.min ? Math.max(0, Math.min(1, (val - geom.min) / (geom.max - geom.min))) : 0;
-    const x = geom.isVertical ? geom.centerX : geom.trackStart + ratio * geom.trackLength;
+    const x = geom.isVertical
+      ? geom.centerX
+      : (typeof geom.handleClientX === 'number' ? geom.handleClientX : geom.trackStart + ratio * geom.trackLength);
     const y = geom.isVertical ? geom.trackStart + (1 - ratio) * geom.trackLength : geom.centerY;
     this._setPosition(x, y, true, false, true);
   }
@@ -1111,6 +1130,11 @@ export class DualSenseCursor {
   }
 
   _nudgeRange(input, dir) {
+    if (input._triSliderApi) {
+      input._triSliderApi.nudge(dir);
+      this._snapToRangeThumb(input);
+      return;
+    }
     const { min, step } = this._getRangeGeometry(input);
     const current = parseFloat(input.value || String(min));
     this._setRangeValue(input, current + dir * step);
@@ -1273,7 +1297,12 @@ export class DualSenseCursor {
               ? { axis: 'y', fixedX: geom.centerX, minY: geom.trackStart, maxY: geom.trackEnd }
               : { axis: 'x', fixedY: geom.centerY, minX: geom.trackStart, maxX: geom.trackEnd };
             this._draggingRange = target;
-            this._setPosition(this.x, this.y, true, false);
+            if (target._triSliderApi) {
+              this._setPosition(this.x, this.y, true, false, true);
+              target._triSliderApi.beginDrag(this.x, this.y);
+            } else {
+              this._setPosition(this.x, this.y, true, false);
+            }
           } else if (target instanceof HTMLElement && target.getAttribute('role') === 'slider') {
             const rect = target.getBoundingClientRect();
             const isVertical = target.getAttribute('aria-orientation') === 'vertical';
@@ -1331,6 +1360,9 @@ export class DualSenseCursor {
         }
       } else if (!clickPressed && this._prevClick) {
         this._el.classList.remove('ds-cursor--pressed');
+        if (this._draggingRange && this._draggingRange._triSliderApi) {
+          this._draggingRange._triSliderApi.endDrag();
+        }
         this._draggingRange = null;
         this._axisLock = null;
         if (this._draggingPointerTarget) {

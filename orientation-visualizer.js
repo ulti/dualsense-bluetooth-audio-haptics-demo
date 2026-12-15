@@ -554,79 +554,38 @@ function clamp01(v) {
   return Math.max(0, Math.min(1, v));
 }
 
-function rgbToHex(r, g, b) {
-  const toHex = (c) => Math.max(0, Math.min(255, Math.round(c))).toString(16).padStart(2, '0');
-  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
-}
-
-// DullShark logo gradient: ice white-cyan -> electric sky -> vivid violet -> hot pink
-const DULLSHARK_PALETTE = [
-  [0.00, [224, 242, 254]],
-  [0.32, [56, 189, 248]],
-  [0.68, [168, 85, 247]],
-  [1.00, [236, 72, 153]],
-];
-
-function sampleDullSharkRgb(t) {
-  const ct = clamp01(t);
-  for (let i = 0; i < DULLSHARK_PALETTE.length - 1; i++) {
-    const [t0, c0] = DULLSHARK_PALETTE[i];
-    const [t1, c1] = DULLSHARK_PALETTE[i + 1];
-    if (ct <= t1 || i === DULLSHARK_PALETTE.length - 2) {
-      const f = clamp01((ct - t0) / Math.max(1e-6, t1 - t0));
-      return [
-        c0[0] + (c1[0] - c0[0]) * f,
-        c0[1] + (c1[1] - c0[1]) * f,
-        c0[2] + (c1[2] - c0[2]) * f,
-      ];
-    }
-  }
-  return [224, 242, 254];
-}
-
 function hash01(a, b, c, seed = 0) {
   const v = Math.sin(a * 41.37 + b * 67.19 + c * 93.71 + seed * 17.83) * 43758.5453;
   return v - Math.floor(v);
 }
 
 /**
- * Compute colorful DullShark triangular-mosaic tile color for a triangle centroid.
- * Mirrors the triangular-pixel logo's cyan -> violet -> pink ramp and alternating ▲/▼ facet contrast.
+ * Compute DullShark triangular-mosaic tile metadata for GPU color cycling.
+ * Mirrors the triangular-pixel logo's non-backtracking color loop and alternating ▲/▼ facet contrast.
  */
 function dullSharkMosaicColor(x, y, z, { mode = 'mosaic', up = true, seed = 0 } = {}) {
   const h1 = hash01(x, y, z, seed);
   const h2 = hash01(y, z, x, seed + 13);
 
-  // Diagonal DullShark ramp from top-left (+X, -Y) ice-cyan -> violet -> bottom-right (-X, +Y) hot pink
+  // Diagonal DullShark ramp from top-left (+X, -Y) -> bottom-right (-X, +Y)
   const baseT = clamp01((0.92 - x) / 1.84 + (y + 0.08) * 0.14);
   const tileT = clamp01(baseT + (h1 - 0.5) * 0.22);
-  const [pr, pg, pb] = sampleDullSharkRgb(tileT);
 
   const dirShade = up ? 1.07 : 0.87;
   const micro = (h2 - 0.5) * 0.14;
 
   if (mode === 'darkMosaic') {
-    const tint = 0.17;
     const shade = (up ? 1.08 : 0.90) + micro * 0.8;
-    return rgbToHex(
-      (16 * (1 - tint) + pr * tint) * shade,
-      (22 * (1 - tint) + pg * tint) * shade,
-      (40 * (1 - tint) + pb * tint) * shade
-    );
+    return { color: '#101628', cycle: [tileT, shade, 2.0] };
   }
   if (mode === 'touchpadMosaic') {
-    const tint = 0.14;
     const shade = (up ? 1.06 : 0.88) + micro * 0.7;
-    return rgbToHex(
-      (12 * (1 - tint) + pr * tint) * shade,
-      (17 * (1 - tint) + pg * tint) * shade,
-      (34 * (1 - tint) + pb * tint) * shade
-    );
+    return { color: '#0c1122', cycle: [tileT, shade, 3.0] };
   }
 
   // 'mosaic': rich vibrant DullShark colorful triangular tiles
   const shade = dirShade + micro;
-  return rgbToHex(pr * shade, pg * shade, pb * shade);
+  return { color: '#ffffff', cycle: [tileT, shade, 1.0] };
 }
 
 function orientTriangleOutward(p0, p1, p2, refCenter) {
@@ -665,8 +624,10 @@ function makeTriFace(p0, p1, p2, colorOrFn, { refCenter = null, signZ = 0, unlit
   const cx = colorPt ? colorPt.x : (pts[0].x + pts[1].x + pts[2].x) / 3;
   const cy = colorPt ? colorPt.y : (pts[0].y + pts[1].y + pts[2].y) / 3;
   const cz = colorPt ? colorPt.z : (pts[0].z + pts[1].z + pts[2].z) / 3;
-  const color = typeof colorOrFn === 'function' ? colorOrFn(cx, cy, cz, { up, seed }) : colorOrFn;
-  return { pts, color, unlit, mosaic, barys: outBarys };
+  const colorSpec = typeof colorOrFn === 'function' ? colorOrFn(cx, cy, cz, { up, seed }) : colorOrFn;
+  const color = typeof colorSpec === 'object' && colorSpec !== null ? colorSpec.color : colorSpec;
+  const cycle = typeof colorSpec === 'object' && colorSpec !== null ? colorSpec.cycle : null;
+  return { pts, color, cycle, unlit, mosaic, barys: outBarys };
 }
 
 /**
@@ -1720,25 +1681,37 @@ function buildDualSenseParts() {
       l2: createRoundedSlabFaces(0, -0.02, -0.055, 0.135, 0.065, 0.11, 0.025, 12, '#11192e', 0, 0, 0, 1.0, false),
       r2: createRoundedSlabFaces(0, -0.02, -0.055, 0.135, 0.065, 0.11, 0.025, 12, '#11192e', 0, 0, 0, 1.0, false),
 
-      // Bright hexagonal faceted thumbsticks L / R (icy cyan left, luminous hot-pink right)
-      lStick: buildHexThumbstick({
-        collar: '#38bdf8',
-        sideA: '#38bdf8',
-        sideB: '#0ea5e9',
-        rimA: '#e0f2fe',
-        rimB: '#bae6fd',
-        dishA: '#7dd3fc',
-        dishB: '#38bdf8',
-      }),
-      rStick: buildHexThumbstick({
-        collar: '#ec4899',
-        sideA: '#ec4899',
-        sideB: '#db2777',
-        rimA: '#fce7f3',
-        rimB: '#fbcfe8',
-        dishA: '#f9a8d4',
-        dishB: '#f472b6',
-      }),
+      // Bright hexagonal faceted thumbsticks L / R synced to left/right ends of the DullShark color cycle
+      lStick: buildHexThumbstick((() => {
+        const spec = (lift, shade) => ({
+          color: `#${Math.max(0, Math.min(255, Math.round(lift * 255))).toString(16).padStart(2, '0')}0000`,
+          cycle: [0.04, shade, 4.0],
+        });
+        return {
+          collar: spec(0.08, 1.0),
+          sideA: spec(0.04, 1.02),
+          sideB: spec(0.0, 0.86),
+          rimA: spec(0.65, 1.04),
+          rimB: spec(0.50, 0.96),
+          dishA: spec(0.32, 1.02),
+          dishB: spec(0.14, 0.90),
+        };
+      })()),
+      rStick: buildHexThumbstick((() => {
+        const spec = (lift, shade) => ({
+          color: `#${Math.max(0, Math.min(255, Math.round(lift * 255))).toString(16).padStart(2, '0')}0000`,
+          cycle: [0.98, shade, 4.0],
+        });
+        return {
+          collar: spec(0.08, 1.0),
+          sideA: spec(0.04, 1.02),
+          sideB: spec(0.0, 0.86),
+          rimA: spec(0.65, 1.04),
+          rimB: spec(0.50, 0.96),
+          dishA: spec(0.32, 1.02),
+          dishB: spec(0.14, 0.90),
+        };
+      })()),
 
       // Plugged-in USB-C connector + cable extending from nose (-Y)
       usbPlug: [
@@ -1896,35 +1869,15 @@ const TOUCH_COLORS = [
 const TOUCH_BOTH_COLOR = [0.80, 0.58, 1.0, 1.0];
 const WAVE_SOUND_COLOR = [0.22, 0.78, 0.98];
 const WAVE_HAPTIC_COLOR = [0.95, 0.34, 0.66];
+const WAVE_PARTICLE_MAX = 240;
 const HUD_GYRO_RING_RGB = [
   [239, 68, 68],
   [34, 197, 94],
   [59, 130, 246],
 ];
 
-function buildRingBuffer(halfWidth, segments = 40) {
-  // Unit-radius annulus in XY plane (radius 1.0 +/- halfWidth)
-  const rIn = Math.max(0.05, 1.0 - halfWidth);
-  const rOut = 1.0 + halfWidth;
-  const data = [];
-  const pushV = (x, y) => data.push(x, y, 0, 0, 0, 1, 1, 1, 1, 1.0, 1, 1, 1);
-  for (let i = 0; i < segments; i++) {
-    const a0 = (i / segments) * Math.PI * 2;
-    const a1 = ((i + 1) / segments) * Math.PI * 2;
-    const c0 = Math.cos(a0), s0 = Math.sin(a0);
-    const c1 = Math.cos(a1), s1 = Math.sin(a1);
-    pushV(c0 * rIn, s0 * rIn);
-    pushV(c0 * rOut, s0 * rOut);
-    pushV(c1 * rOut, s1 * rOut);
-    pushV(c0 * rIn, s0 * rIn);
-    pushV(c1 * rOut, s1 * rOut);
-    pushV(c1 * rIn, s1 * rIn);
-  }
-  return new Float32Array(data);
-}
-
 function buildDualSenseTriangleBuffer(faces) {
-  // Stride: 13 floats -> pos(3), normal(3), color(3), unlit(1), bary(3)
+  // Stride: 16 floats -> pos(3), normal(3), color(3), unlit(1), bary(3), cycle(3: tileT, shade, mode)
   const data = [];
   const BARY = [
     [1, 0, 0],
@@ -1943,17 +1896,23 @@ function buildDualSenseTriangleBuffer(faces) {
     const nl = Math.hypot(nx, ny, nz) || 1;
     nx /= nl; ny /= nl; nz /= nl;
 
-    const [r, g, b] = parseHexColorNorm(face.color);
+    const colorSpec = face.color;
+    const hex = typeof colorSpec === 'object' && colorSpec !== null ? colorSpec.color : colorSpec;
+    const cycle = face.cycle || (typeof colorSpec === 'object' && colorSpec !== null ? colorSpec.cycle : null);
+    const [r, g, b] = parseHexColorNorm(hex);
     const unlit = face.unlit ? 1.0 : 0.0;
     const useMosaicEdge = Boolean(face.mosaic);
     const customBarys = face.barys && pts.length === 3 ? face.barys : null;
+    const c0 = cycle ? cycle[0] : 0.0;
+    const c1 = cycle ? cycle[1] : 0.0;
+    const c2 = cycle ? cycle[2] : 0.0;
 
     for (let i = 1; i < pts.length - 1; i++) {
       const tri = [pts[0], pts[i], pts[i + 1]];
       for (let v = 0; v < 3; v++) {
         const p = tri[v];
         const bCoord = customBarys ? customBarys[v] : (useMosaicEdge ? BARY[v] : [1, 1, 1]);
-        data.push(p.x, p.y, p.z, nx, ny, nz, r, g, b, unlit, bCoord[0], bCoord[1], bCoord[2]);
+        data.push(p.x, p.y, p.z, nx, ny, nz, r, g, b, unlit, bCoord[0], bCoord[1], bCoord[2], c0, c1, c2);
       }
     }
   }
@@ -1967,7 +1926,7 @@ function buildFloorLineBuffer() {
   const data = [];
 
   const pushPt = (x, y, z, r, g, b) => {
-    data.push(x, y, z, 0, 0, 1, r, g, b, 1.0, 1, 1, 1);
+    data.push(x, y, z, 0, 0, 1, r, g, b, 1.0, 1, 1, 1, 0, 0, 0);
   };
 
   for (let i = 0; i < steps; i++) {
@@ -2147,6 +2106,23 @@ export class DualSenseOrientationVisualizer {
     this._dotOffset = { x: 0, y: 0, z: 0 };
     this._lastFrameTime = null;
 
+    this._colorScrollPhase = 0;
+    this._waveParticles = Array.from({ length: WAVE_PARTICLE_MAX }, () => ({
+      active: false,
+      px: 0, py: 0, pz: 0,
+      dx: 0, dy: 0, dz: 1,
+      nx: 0, ny: 0, nz: -1,
+      v0x: 1, v0y: 0, v0z: 0,
+      v1x: -0.5, v1y: 0.8660254, v1z: 0,
+      v2x: -0.5, v2y: -0.8660254, v2z: 0,
+      speed: 0,
+      size: 0.06,
+      age: 0,
+      life: 1.0,
+      r: 1, g: 1, b: 1,
+    }));
+    this._waveParticleCursor = 0;
+    this._waveSpawnAccum = { sound: 0, hapticLeft: 0, hapticRight: 0 };
     this.isRunning = false;
     this.isConnected = false;
     this.rafId = null;
@@ -2164,19 +2140,61 @@ export class DualSenseOrientationVisualizer {
       attribute vec3 aColor;
       attribute float aUnlit;
       attribute vec3 aBary;
+      attribute vec3 aCycle;
       uniform mat4 uProjView;
       uniform mat4 uModel;
+      uniform float uColorPhase;
       varying vec3 vNormal;
       varying vec3 vColor;
       varying float vUnlit;
       varying vec3 vBary;
+      varying float vAlpha;
+
+      vec3 sampleDullSharkCycle(float phase) {
+        float t = fract(phase);
+        vec3 c;
+        if (t < 0.14) {
+          c = mix(vec3(0.0, 215.0, 255.0), vec3(0.0, 96.0, 255.0), t / 0.14);
+        } else if (t < 0.28) {
+          c = mix(vec3(0.0, 96.0, 255.0), vec3(160.0, 0.0, 255.0), (t - 0.14) / 0.14);
+        } else if (t < 0.44) {
+          c = mix(vec3(160.0, 0.0, 255.0), vec3(255.0, 0.0, 132.0), (t - 0.28) / 0.16);
+        } else if (t < 0.60) {
+          c = mix(vec3(255.0, 0.0, 132.0), vec3(232.0, 0.0, 44.0), (t - 0.44) / 0.16);
+        } else if (t < 0.74) {
+          c = mix(vec3(232.0, 0.0, 44.0), vec3(32.0, 18.0, 128.0), (t - 0.60) / 0.14);
+        } else if (t < 0.87) {
+          c = mix(vec3(32.0, 18.0, 128.0), vec3(0.0, 224.0, 188.0), (t - 0.74) / 0.13);
+        } else {
+          c = mix(vec3(0.0, 224.0, 188.0), vec3(0.0, 215.0, 255.0), (t - 0.87) / 0.13);
+        }
+        c /= 255.0;
+        float maxCh = max(max(c.r, c.g), max(c.b, 0.004));
+        float floorBoost = maxCh < 0.64706 ? 0.64706 / maxCh : 1.0;
+        return clamp(c * floorBoost, 0.0, 1.0);
+      }
+
       void main() {
         gl_Position = uProjView * uModel * vec4(aPos, 1.0);
         gl_PointSize = 1.0;
         vNormal = mat3(uModel) * aNormal;
-        vColor = aColor;
+        if (aCycle.z < 0.5) {
+          vColor = aColor;
+        } else {
+          vec3 pr = sampleDullSharkCycle(aCycle.x * 0.44 - uColorPhase);
+          if (aCycle.z < 1.5) {
+            vColor = clamp(pr * aCycle.y, 0.0, 1.0);
+          } else if (aCycle.z < 2.5) {
+            vColor = clamp(mix(vec3(16.0, 22.0, 40.0) / 255.0, pr, 0.17) * aCycle.y, 0.0, 1.0);
+          } else if (aCycle.z < 3.5) {
+            vColor = clamp(mix(vec3(12.0, 17.0, 34.0) / 255.0, pr, 0.14) * aCycle.y, 0.0, 1.0);
+          } else {
+            vColor = clamp(mix(pr, vec3(0.94, 0.98, 1.0), aColor.r) * aCycle.y, 0.0, 1.0);
+          }
+        }
         vUnlit = aUnlit;
         vBary = aBary;
+        vAlpha = aCycle.z < -0.5 ? clamp(aCycle.x, 0.0, 1.0) : 1.0;
       }
     `;
     const fsSrc = `
@@ -2189,6 +2207,7 @@ export class DualSenseOrientationVisualizer {
       varying vec3 vColor;
       varying float vUnlit;
       varying vec3 vBary;
+      varying float vAlpha;
       void main() {
         vec3 N = normalize(vNormal);
         vec3 L = normalize(uLightDir);
@@ -2206,7 +2225,7 @@ export class DualSenseOrientationVisualizer {
         float edgeDist = min(vBary.x, min(vBary.y, vBary.z));
         float seam = smoothstep(0.008, 0.038, edgeDist);
         col = mix(col * 0.72, col, seam);
-        gl_FragColor = vec4(col, uAlpha);
+        gl_FragColor = vec4(col, uAlpha * vAlpha);
       }
     `;
 
@@ -2229,8 +2248,10 @@ export class DualSenseOrientationVisualizer {
       aColor: gl.getAttribLocation(prog, 'aColor'),
       aUnlit: gl.getAttribLocation(prog, 'aUnlit'),
       aBary: gl.getAttribLocation(prog, 'aBary'),
+      aCycle: gl.getAttribLocation(prog, 'aCycle'),
       uProjView: gl.getUniformLocation(prog, 'uProjView'),
       uModel: gl.getUniformLocation(prog, 'uModel'),
+      uColorPhase: gl.getUniformLocation(prog, 'uColorPhase'),
       uLightDir: gl.getUniformLocation(prog, 'uLightDir'),
       uHighlight: gl.getUniformLocation(prog, 'uHighlight'),
       uColorOverride: gl.getUniformLocation(prog, 'uColorOverride'),
@@ -2241,12 +2262,13 @@ export class DualSenseOrientationVisualizer {
     gl.enableVertexAttribArray(this.loc.aColor);
     gl.enableVertexAttribArray(this.loc.aUnlit);
     gl.enableVertexAttribArray(this.loc.aBary);
+    gl.enableVertexAttribArray(this.loc.aCycle);
 
     const createBuf = (arr) => {
       const buf = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
       gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
-      return { buf, count: arr.length / 13 };
+      return { buf, count: arr.length / 16 };
     };
 
     // Sparse 5x3x3 = 45-dot 3D grid for relative motion visualization
@@ -2262,7 +2284,8 @@ export class DualSenseOrientationVisualizer {
             0, 0, 1,
             0.52, 0.55, 0.62,
             1.0,
-            1, 1, 1
+            1, 1, 1,
+            0, 0, 0
           );
         }
       }
@@ -2292,22 +2315,27 @@ export class DualSenseOrientationVisualizer {
       ),
     }));
     this.floorBuf = createBuf(buildFloorLineBuffer());
-    this.ringBufs = {
-      thin: createBuf(buildRingBuffer(0.03)),
-      med: createBuf(buildRingBuffer(0.065)),
-      bold: createBuf(buildRingBuffer(0.11)),
-    };
+    this._waveParticleData = new Float32Array(WAVE_PARTICLE_MAX * 3 * 16);
+    const waveBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, waveBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, this._waveParticleData, gl.DYNAMIC_DRAW);
+    this._waveParticleBuf = { buf: waveBuf, count: 0 };
   }
 
   _bindBuffer(bufObj) {
     const gl = this.gl;
-    const stride = 13 * 4;
+    const stride = 16 * 4;
     gl.bindBuffer(gl.ARRAY_BUFFER, bufObj.buf);
     gl.vertexAttribPointer(this.loc.aPos, 3, gl.FLOAT, false, stride, 0);
     gl.vertexAttribPointer(this.loc.aNormal, 3, gl.FLOAT, false, stride, 3 * 4);
     gl.vertexAttribPointer(this.loc.aColor, 3, gl.FLOAT, false, stride, 6 * 4);
     gl.vertexAttribPointer(this.loc.aUnlit, 1, gl.FLOAT, false, stride, 9 * 4);
     gl.vertexAttribPointer(this.loc.aBary, 3, gl.FLOAT, false, stride, 10 * 4);
+    gl.vertexAttribPointer(this.loc.aCycle, 3, gl.FLOAT, false, stride, 13 * 4);
+  }
+
+  setColorScrollPhase(phase) {
+    this._colorScrollPhase = ((phase % 1) + 1) % 1;
   }
 
   updateMotion(motion, motionBatch = null) {
@@ -2442,6 +2470,12 @@ export class DualSenseOrientationVisualizer {
     };
     this.gyroPhases = { x: 0, y: 0, z: 0 };
     this._dotOffset = { x: 0, y: 0, z: 0 };
+    if (this._waveParticles) {
+      for (let i = 0; i < this._waveParticles.length; i++) {
+        this._waveParticles[i].active = false;
+      }
+    }
+    this._waveSpawnAccum = { sound: 0, hapticLeft: 0, hapticRight: 0 };
     this._lastFrameTime = null;
     if (this.onOrientationChange) {
       this.onOrientationChange({ pitch: 0, roll: 0, yaw: 0, accelTrust: 1 });
@@ -2533,6 +2567,7 @@ export class DualSenseOrientationVisualizer {
     const projView = this._projViewMat;
 
     gl.uniformMatrix4fv(this.loc.uProjView, false, projView);
+    gl.uniform1f(this.loc.uColorPhase, this._colorScrollPhase);
     gl.uniform3f(this.loc.uLightDir, 0.35, 0.55, 0.76);
 
     const dtSec = this._lastFrameTime !== null
@@ -2757,59 +2792,204 @@ export class DualSenseOrientationVisualizer {
     if (plugged.usb) drawPart('usbPlug');
     if (plugged.headset) drawPart('headsetPlug');
 
-    // 3. 2D screen-space concentric sound & haptic vibration waves (always on top)
+    // 3. 3D equilateral triangle particles flung outward from sound & haptic sources
+    //    Each triangle's normal vector points back toward its emitter source; density scales with intensity
     const fb = this.feedbackState;
-    if (fb.soundLevel > 0.02 || fb.hapticLeft > 0.02 || fb.hapticRight > 0.02) {
-      const mvp = mat4MultiplyInto(this._mvpMat, projView, modelMat);
-
-      const drawWaves2D = (cx, cy, cz, intensity, color, maxRadiusNdc, speed, minTier = 'thin') => {
-        if (intensity <= 0.02) return;
-        const wNdc = mvp[3] * cx + mvp[7] * cy + mvp[11] * cz + mvp[15];
-        if (wNdc <= 0.1) return;
-        const ndcX = (mvp[0] * cx + mvp[4] * cy + mvp[8] * cz + mvp[12]) / wNdc;
-        const ndcY = (mvp[1] * cx + mvp[5] * cy + mvp[9] * cz + mvp[13]) / wNdc;
-
-        const tier = intensity > 0.66 ? 'bold' : intensity > 0.33 ? 'med' : minTier;
-        const ringBuf = this.ringBufs[tier];
-        this._bindBuffer(ringBuf);
-        gl.uniform1f(this.loc.uHighlight, 0.0);
-        gl.uniform4f(this.loc.uColorOverride, color[0], color[1], color[2], 1.0);
-
-        for (let i = 0; i < 3; i++) {
-          const phase = ((now * 0.001 * speed) + i / 3) % 1.0;
-          const radius = 0.025 + phase * maxRadiusNdc;
-          const alpha = Math.min(1.0, (1.0 - phase) * (0.65 + 0.35 * Math.min(1, intensity)));
-          mat4TranslateInto(this._tmpMatA, ndcX, ndcY, 0);
-          mat4ScaleInto(this._tmpMatB, radius / aspect, radius, 1);
-          const mat = mat4MultiplyInto(this._tmpMatC, this._tmpMatA, this._tmpMatB);
-          gl.uniformMatrix4fv(this.loc.uModel, false, mat);
-          gl.uniform1f(this.loc.uAlpha, alpha);
-          gl.drawArrays(gl.TRIANGLES, 0, ringBuf.count);
+    const spawnWaveTri = (lx, ly, lz, color, intensity) => {
+      const pool = this._waveParticles;
+      let p = null;
+      for (let i = 0; i < pool.length; i++) {
+        const idx = (this._waveParticleCursor + i) % pool.length;
+        if (!pool[idx].active) {
+          p = pool[idx];
+          this._waveParticleCursor = (idx + 1) % pool.length;
+          break;
         }
-      };
+      }
+      if (!p) {
+        p = pool[this._waveParticleCursor];
+        this._waveParticleCursor = (this._waveParticleCursor + 1) % pool.length;
+      }
 
-      gl.disable(gl.DEPTH_TEST);
+      // Transform body-local emitter origin into world space
+      const ox = modelMat[0] * lx + modelMat[4] * ly + modelMat[8] * lz + modelMat[12];
+      const oy = modelMat[1] * lx + modelMat[5] * ly + modelMat[9] * lz + modelMat[13];
+      const oz = modelMat[2] * lx + modelMat[6] * ly + modelMat[10] * lz + modelMat[14];
+
+      // Uniform random unit direction on the 3D sphere
+      const dz = Math.random() * 2 - 1;
+      const theta = Math.random() * Math.PI * 2;
+      const sinPhi = Math.sqrt(Math.max(0, 1 - dz * dz));
+      const dx = sinPhi * Math.cos(theta);
+      const dy = sinPhi * Math.sin(theta);
+
+      // Normal points strictly back toward the source (-D)
+      const nx = -dx;
+      const ny = -dy;
+      const nz = -dz;
+
+      // Orthonormal tangent basis (T, B) perpendicular to N, randomly spun in-plane
+      let tx, ty, tz;
+      if (Math.abs(nz) < 0.9) {
+        // cross((0, 0, 1), N) = (-ny, nx, 0)
+        tx = -ny;
+        ty = nx;
+        tz = 0;
+      } else {
+        // cross((1, 0, 0), N) = (0, -nz, ny)
+        tx = 0;
+        ty = -nz;
+        tz = ny;
+      }
+      const invT = 1 / (Math.hypot(tx, ty, tz) || 1);
+      tx *= invT;
+      ty *= invT;
+      tz *= invT;
+      // B = cross(N, T)
+      const bx = ny * tz - nz * ty;
+      const by = nz * tx - nx * tz;
+      const bz = nx * ty - ny * tx;
+
+      const spin = Math.random() * Math.PI * 2;
+      const cs = Math.cos(spin);
+      const sn = Math.sin(spin);
+      const ux = cs * tx + sn * bx;
+      const uy = cs * ty + sn * by;
+      const uz = cs * tz + sn * bz;
+      const vx = -sn * tx + cs * bx;
+      const vy = -sn * ty + cs * by;
+      const vz = -sn * tz + cs * bz;
+
+      const startDist = 0.04 + Math.random() * 0.05;
+      p.active = true;
+      p.px = ox + dx * startDist;
+      p.py = oy + dy * startDist;
+      p.pz = oz + dz * startDist;
+      p.dx = dx;
+      p.dy = dy;
+      p.dz = dz;
+      p.nx = nx;
+      p.ny = ny;
+      p.nz = nz;
+      // Unit equilateral triangle vertices in the plane perpendicular to N
+      p.v0x = ux;
+      p.v0y = uy;
+      p.v0z = uz;
+      p.v1x = -0.5 * ux + 0.8660254 * vx;
+      p.v1y = -0.5 * uy + 0.8660254 * vy;
+      p.v1z = -0.5 * uz + 0.8660254 * vz;
+      p.v2x = -0.5 * ux - 0.8660254 * vx;
+      p.v2y = -0.5 * uy - 0.8660254 * vy;
+      p.v2z = -0.5 * uz - 0.8660254 * vz;
+      p.speed = 0.55 + Math.random() * 0.45 + Math.min(1, intensity) * 0.45;
+      p.size = 0.050 + Math.random() * 0.026;
+      p.age = 0;
+      p.life = 0.88 + Math.random() * 0.24; // ~1 second lifetime
+      const shadeVar = 0.88 + Math.random() * 0.28;
+      p.r = Math.min(1, color[0] * shadeVar);
+      p.g = Math.min(1, color[1] * shadeVar);
+      p.b = Math.min(1, color[2] * shadeVar);
+    };
+
+    const emitFromSource = (key, lx, ly, lz, intensity, color, maxRate) => {
+      if (intensity <= 0.02) {
+        this._waveSpawnAccum[key] = 0;
+        return;
+      }
+      const clamped = Math.min(1, intensity);
+      const rate = 4.0 + Math.pow(clamped, 1.25) * maxRate;
+      this._waveSpawnAccum[key] = Math.min(6, this._waveSpawnAccum[key] + rate * dtSec);
+      while (this._waveSpawnAccum[key] >= 1) {
+        this._waveSpawnAccum[key] -= 1;
+        spawnWaveTri(lx, ly, lz, color, clamped);
+      }
+    };
+
+    // Sound waves: controller speaker OR end of 3.5mm headset jack (DullShark cyan)
+    if (fb.audioTarget === 'headset') {
+      emitFromSource('sound', 0, 0.63, 0.02, fb.soundLevel, WAVE_SOUND_COLOR, 46);
+    } else {
+      emitFromSource('sound', 0, 0.11, 0.19, fb.soundLevel, WAVE_SOUND_COLOR, 46);
+    }
+    // Handle vibration waves (DullShark hot pink)
+    emitFromSource('hapticLeft', 0.78, 0.44, -0.16, fb.hapticLeft, WAVE_HAPTIC_COLOR, 38);
+    emitFromSource('hapticRight', -0.78, 0.44, -0.16, fb.hapticRight, WAVE_HAPTIC_COLOR, 38);
+
+    // Step in-flight particles and pack into a single dynamic WebGL batch
+    const vData = this._waveParticleData;
+    const drag = Math.exp(-1.1 * dtSec);
+    let activeTris = 0;
+    for (let i = 0; i < this._waveParticles.length; i++) {
+      const p = this._waveParticles[i];
+      if (!p.active) continue;
+      p.age += dtSec;
+      if (p.age >= p.life) {
+        p.active = false;
+        continue;
+      }
+      p.speed *= drag;
+      const step = p.speed * dtSec;
+      p.px += p.dx * step;
+      p.py += p.dy * step;
+      p.pz += p.dz * step;
+
+      const t = p.age / p.life;
+      const fadeIn = t < 0.06 ? t / 0.06 : 1.0;
+      const fadeOut = (1.0 - t) * (1.0 - 0.35 * t);
+      const alpha = fadeIn * fadeOut * 0.92;
+      if (alpha <= 0.005) continue;
+
+      const curSize = p.size * (0.72 + 0.38 * Math.min(1, t * 5) - 0.18 * t);
+      const base = activeTris * 48; // 3 vertices * 16 floats
+
+      // Vertex 0
+      vData[base]      = p.px + p.v0x * curSize;
+      vData[base + 1]  = p.py + p.v0y * curSize;
+      vData[base + 2]  = p.pz + p.v0z * curSize;
+      vData[base + 3]  = p.nx; vData[base + 4]  = p.ny; vData[base + 5]  = p.nz;
+      vData[base + 6]  = p.r;  vData[base + 7]  = p.g;  vData[base + 8]  = p.b;
+      vData[base + 9]  = 0.55;
+      vData[base + 10] = 1;    vData[base + 11] = 0;    vData[base + 12] = 0;
+      vData[base + 13] = alpha; vData[base + 14] = 0;   vData[base + 15] = -1.0;
+
+      // Vertex 1
+      vData[base + 16] = p.px + p.v1x * curSize;
+      vData[base + 17] = p.py + p.v1y * curSize;
+      vData[base + 18] = p.pz + p.v1z * curSize;
+      vData[base + 19] = p.nx; vData[base + 20] = p.ny; vData[base + 21] = p.nz;
+      vData[base + 22] = p.r;  vData[base + 23] = p.g;  vData[base + 24] = p.b;
+      vData[base + 25] = 0.55;
+      vData[base + 26] = 0;    vData[base + 27] = 1;    vData[base + 28] = 0;
+      vData[base + 29] = alpha; vData[base + 30] = 0;   vData[base + 31] = -1.0;
+
+      // Vertex 2
+      vData[base + 32] = p.px + p.v2x * curSize;
+      vData[base + 33] = p.py + p.v2y * curSize;
+      vData[base + 34] = p.pz + p.v2z * curSize;
+      vData[base + 35] = p.nx; vData[base + 36] = p.ny; vData[base + 37] = p.nz;
+      vData[base + 38] = p.r;  vData[base + 39] = p.g;  vData[base + 40] = p.b;
+      vData[base + 41] = 0.55;
+      vData[base + 42] = 0;    vData[base + 43] = 0;    vData[base + 44] = 1;
+      vData[base + 45] = alpha; vData[base + 46] = 0;   vData[base + 47] = -1.0;
+
+      activeTris++;
+    }
+
+    if (activeTris > 0 && this._waveParticleBuf) {
+      gl.enable(gl.DEPTH_TEST);
       gl.enable(gl.BLEND);
       gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
-      gl.uniformMatrix4fv(this.loc.uProjView, false, IDENTITY_MAT4);
-
-      // Sound waves: controller speaker OR end of 3.5mm headset jack (DullShark cyan)
-      if (fb.soundLevel > 0.02) {
-        if (fb.audioTarget === 'headset') {
-          drawWaves2D(0, 0.63, 0.02, fb.soundLevel, WAVE_SOUND_COLOR, 0.16, 1.35, 'thin');
-        } else {
-          drawWaves2D(0, 0.11, 0.19, fb.soundLevel, WAVE_SOUND_COLOR, 0.20, 1.35, 'thin');
-        }
-      }
-
-      // Handle vibration waves (DullShark hot pink)
-      drawWaves2D(0.78, 0.44, -0.16, fb.hapticLeft, WAVE_HAPTIC_COLOR, 0.22, 1.6);
-      drawWaves2D(-0.78, 0.44, -0.16, fb.hapticRight, WAVE_HAPTIC_COLOR, 0.22, 1.6);
-
+      gl.uniformMatrix4fv(this.loc.uProjView, false, projView);
+      gl.uniformMatrix4fv(this.loc.uModel, false, IDENTITY_MAT4);
+      gl.uniform1f(this.loc.uHighlight, 0.0);
+      gl.uniform4f(this.loc.uColorOverride, 0, 0, 0, 0);
+      gl.uniform1f(this.loc.uAlpha, 1.0);
+      this._bindBuffer(this._waveParticleBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, vData.subarray(0, activeTris * 48));
+      gl.drawArrays(gl.TRIANGLES, 0, activeTris * 3);
       gl.depthMask(true);
       gl.disable(gl.BLEND);
-      gl.enable(gl.DEPTH_TEST);
     }
 
     if (this.onOrientationChange && now - this._lastEulerEmit > 50) {

@@ -4,34 +4,65 @@ const BLACK_KEY_CLASSES = new Set([1, 3, 6, 8, 10]);
 const SEMITONE_DOWN = Math.pow(2, -0.5 / 12);
 const SEMITONE_UP = Math.pow(2, 0.5 / 12);
 const NOTE_GREEN_BASE = [0.012, 1.0, 0.14];
-const MAGENTA_BASE = [1.0, 0.014, 0.64];
 const SPECTRO_RGB = Array.from({ length: 256 }, (_, b) => {
   const lum = Math.round(15 + (b / 255) * 125);
   return `rgb(${lum}, ${lum}, ${lum})`;
 });
-// Precomputed 256-stop DullShark logo gradient LUT (ice cyan -> electric sky -> vivid violet -> hot pink)
-const DULLSHARK_FFT_LUT = Array.from({ length: 256 }, (_, idx) => {
-  const t = idx / 255;
+// Precomputed 256-stop non-backtracking DullShark cycle LUT (exact match to title & LED color loop)
+const DULLSHARK_CYCLE_LUT = Array.from({ length: 256 }, (_, idx) => {
+  const t = idx / 256;
   const stops = [
-    [0.00, [224, 242, 254]],
-    [0.32, [56, 189, 248]],
-    [0.68, [168, 85, 247]],
-    [1.00, [236, 72, 153]],
+    [0.00, [0, 215, 255]],   // Electric cyan
+    [0.14, [0, 96, 255]],    // Electric cobalt blue
+    [0.28, [160, 0, 255]],   // Vivid violet
+    [0.44, [255, 0, 132]],   // Hot DullShark pink
+    [0.60, [232, 0, 44]],    // Neon ruby crimson
+    [0.74, [32, 18, 128]],   // Deep abyssal ocean trough
+    [0.87, [0, 224, 188]],   // Electric aqua-teal
+    [1.00, [0, 215, 255]],   // Seamless wrap back to electric cyan
   ];
   for (let i = 0; i < stops.length - 1; i++) {
     const [t0, c0] = stops[i];
     const [t1, c1] = stops[i + 1];
     if (t <= t1 || i === stops.length - 2) {
       const f = Math.max(0, Math.min(1, (t - t0) / Math.max(1e-6, t1 - t0)));
+      const br = c0[0] + (c1[0] - c0[0]) * f;
+      const bg = c0[1] + (c1[1] - c0[1]) * f;
+      const bb = c0[2] + (c1[2] - c0[2]) * f;
+      const maxCh = Math.max(br, bg, bb, 1);
+      const floorBoost = maxCh < 165 ? 165 / maxCh : 1;
       return [
-        c0[0] + (c1[0] - c0[0]) * f,
-        c0[1] + (c1[1] - c0[1]) * f,
-        c0[2] + (c1[2] - c0[2]) * f,
+        Math.min(255, br * floorBoost),
+        Math.min(255, bg * floorBoost),
+        Math.min(255, bb * floorBoost),
       ];
     }
   }
-  return [236, 72, 153];
+  return [0, 215, 255];
 });
+
+function sampleDullSharkCycleLut(phase) {
+  const t = ((phase % 1) + 1) % 1;
+  return DULLSHARK_CYCLE_LUT[Math.floor(t * 256) & 255];
+}
+
+// Normalized linear-light chromaticity LUT for HDR tone-mapped F0 pitch lines & Gaussian glow
+const DULLSHARK_CYCLE_LINEAR_LUT = DULLSHARK_CYCLE_LUT.map(([r, g, b]) => {
+  const lr = Math.pow(r / 255, 2.2);
+  const lg = Math.pow(g / 255, 2.2);
+  const lb = Math.pow(b / 255, 2.2);
+  const peak = Math.max(lr, lg, lb, 1e-4);
+  return [
+    Math.max(0.014, lr / peak),
+    Math.max(0.014, lg / peak),
+    Math.max(0.014, lb / peak),
+  ];
+});
+
+function sampleDullSharkLinearLut(phase) {
+  const t = ((phase % 1) + 1) % 1;
+  return DULLSHARK_CYCLE_LINEAR_LUT[Math.floor(t * 256) & 255];
+}
 
 export class WaterfallVisualizer {
   constructor({ canvas, ctx, pianoCanvas = null, analyserNode, dataArray, sampleRate = 48000 }) {
@@ -56,6 +87,7 @@ export class WaterfallVisualizer {
     this.f0StaleThresholdSec = 0.35;
     this.showBeats = true;
     this.energy = 0;
+    this.colorScrollPhase = 0;
 
     // Adaptive live song-intensity envelopes for continuous HDR color breathing
     this._intensityFast = 0;
@@ -64,8 +96,8 @@ export class WaterfallVisualizer {
     this.songIntensity = 0;
     this._intensityHistory = []; // { time, intensity } ring for speed-of-sound propagation delay
 
-    // Cached 1D HDR Gaussian falloff sprites for continuous Fundamental Frequency tinting
-    this._pitchPulseSprites = null;
+    // Cached 2D HDR Gaussian sprite sheet (hue x drive) for Fundamental Frequency halo tinting
+    this._pitchPulseSheet = null;
 
     // Note collections
     this.notes = [];
@@ -306,6 +338,15 @@ export class WaterfallVisualizer {
     this.renderPianoAxis();
   }
 
+  setColorScrollPhase(phase) {
+    const next = ((phase % 1) + 1) % 1;
+    if (next === this.colorScrollPhase) return;
+    this.colorScrollPhase = next;
+    if (this.pressedPianoMidi !== null) {
+      this.renderPianoAxis();
+    }
+  }
+
   /**
    * Render 88-key piano ruler outline (A0 to C8) aligned to log-frequency pitch coordinates
    */
@@ -331,8 +372,8 @@ export class WaterfallVisualizer {
 
     const { whiteKeys, blackKeys, bh } = this._computePianoLayout(width, height);
     const sampleDullSharkRgb = (xPos) => {
-      const lutIdx = Math.max(0, Math.min(255, Math.round((xPos / width) * 255)));
-      const [r, g, b] = DULLSHARK_FFT_LUT[lutIdx];
+      const tx = Math.max(0, Math.min(1, xPos / width));
+      const [r, g, b] = sampleDullSharkCycleLut(tx * 0.44 - this.colorScrollPhase);
       return [Math.round(r), Math.round(g), Math.round(b)];
     };
 
@@ -681,53 +722,73 @@ export class WaterfallVisualizer {
   }
 
   /**
-   * Lazily build 32 quantized 1D HDR Gaussian sprites for Continuous Fundamental Frequency.
-   * Evaluates local sensor exposure (exposure * Gaussian(z)) at every pixel across [-3 sigma, +3 sigma],
-   * keeping the outer halo bright electric magenta while the exact center blows out white-hot
-   * on peak song swells and beat impacts.
+   * Lazily build a compact 128 x (HUE_BINS * DRIVE_BINS) HDR Gaussian sprite sheet for
+   * Continuous Fundamental Frequency, matching the cycling DullShark colormap at every pitch
+   * while blowing out white-hot at the exact center on peak song swells and beat impacts.
    */
-  _getPitchPulseSprite(drive) {
-    const levels = 32;
-    if (!this._pitchPulseSprites) {
-      this._pitchPulseSprites = new Array(levels);
-      const w = 128;
-      const edge = Math.exp(-4.5);
-      const invSpan = 1 / (1 - edge);
-      const magentaBase = [1.0, 0.014, 0.64];
-      for (let lvl = 0; lvl < levels; lvl++) {
-        const p = lvl / (levels - 1);
-        const peakExposure = Math.pow(2, 0.9 + p * 4.6);
-        const sprite = document.createElement('canvas');
-        sprite.width = w;
-        sprite.height = 1;
-        const sCtx = sprite.getContext('2d');
-        if (sCtx) {
-          const img = sCtx.createImageData(w, 1);
-          const data = img.data;
-          // Optical bloom subtly widens alpha shoulder at higher HDR drive while still hitting 0 at +/-3 sigma
+  _ensurePitchPulseSheet() {
+    const HUE_BINS = 64;
+    const DRIVE_BINS = 16;
+    if (this._pitchPulseSheet) return this._pitchPulseSheet;
+
+    const w = 128;
+    const h = HUE_BINS * DRIVE_BINS;
+    const edge = Math.exp(-4.5);
+    const invSpan = 1 / (1 - edge);
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const sCtx = canvas.getContext('2d');
+    if (sCtx) {
+      const img = sCtx.createImageData(w, h);
+      const data = img.data;
+      const gProfile = new Float32Array(w);
+      const gPow = new Float32Array(w);
+      for (let i = 0; i < w; i++) {
+        const u = ((i + 0.5) / w) * 2 - 1;
+        const z = u * 3.0;
+        const raw = Math.exp(-0.5 * z * z);
+        const g = Math.max(0, (raw - edge) * invSpan);
+        gProfile[i] = g;
+        gPow[i] = Math.pow(g, 1.15);
+      }
+
+      const rgbScratch = [0, 0, 0];
+      for (let hIdx = 0; hIdx < HUE_BINS; hIdx++) {
+        const baseRgb = sampleDullSharkLinearLut(hIdx / HUE_BINS);
+        for (let lvl = 0; lvl < DRIVE_BINS; lvl++) {
+          const p = lvl / (DRIVE_BINS - 1);
+          const peakExposure = Math.pow(2, 0.9 + p * 4.6);
           const alphaGamma = 0.92 - 0.26 * p;
+          const rowOffset = (hIdx * DRIVE_BINS + lvl) * w * 4;
           for (let i = 0; i < w; i++) {
-            const u = ((i + 0.5) / w) * 2 - 1;
-            const z = u * 3.0;
-            const raw = Math.exp(-0.5 * z * z);
-            const g = Math.max(0, (raw - edge) * invSpan);
-            // Keep outer halo vivid magenta even where Gaussian weight is modest, while core overexposes
-            const localExposure = Math.max(1.7, peakExposure * Math.pow(g, 1.15));
-            const [r, gc, b] = this._hdrSensorRgb(localExposure, magentaBase);
-            const o = i * 4;
-            data[o] = r;
-            data[o + 1] = gc;
-            data[o + 2] = b;
+            const g = gProfile[i];
+            const localExposure = Math.max(1.7, peakExposure * gPow[i]);
+            this._hdrSensorRgb(localExposure, baseRgb, rgbScratch);
+            const o = rowOffset + i * 4;
+            data[o] = rgbScratch[0];
+            data[o + 1] = rgbScratch[1];
+            data[o + 2] = rgbScratch[2];
             data[o + 3] = Math.round(Math.pow(g, alphaGamma) * 255);
           }
-          sCtx.putImageData(img, 0, 0);
         }
-        this._pitchPulseSprites[lvl] = sprite;
       }
+      sCtx.putImageData(img, 0, 0);
     }
+
+    this._pitchPulseSheet = { canvas, w, hueBins: HUE_BINS, driveBins: DRIVE_BINS };
+    return this._pitchPulseSheet;
+  }
+
+  _drawPitchPulse(ctx, xCenter, y, drawW, drawH, canvasWidth, drive) {
+    const sheet = this._ensurePitchPulseSheet();
+    const tx = Math.max(0, Math.min(1, xCenter / Math.max(1, canvasWidth)));
+    const phase = ((tx * 0.44 - this.colorScrollPhase) % 1 + 1) % 1;
+    const hIdx = Math.floor(phase * sheet.hueBins) % sheet.hueBins;
     const safeDrive = Number.isFinite(drive) ? drive : 0;
-    const idx = Math.max(0, Math.min(levels - 1, Math.round(safeDrive * (levels - 1))));
-    return this._pitchPulseSprites[idx];
+    const dIdx = Math.max(0, Math.min(sheet.driveBins - 1, Math.round(safeDrive * (sheet.driveBins - 1))));
+    const row = hIdx * sheet.driveBins + dIdx;
+    ctx.drawImage(sheet.canvas, 0, row, sheet.w, 1, xCenter - drawW * 0.5, y, drawW, drawH);
   }
 
   /**
@@ -1337,9 +1398,8 @@ export class WaterfallVisualizer {
                 0,
                 Math.min(1, localDrive.continuousDrive * (0.60 + 0.40 * detStrength) + segImpact * 0.78)
               );
-              const sprite = this._getPitchPulseSprite(segDrive);
               oCtx.globalAlpha = Math.min(1.0, baseAlpha + segDrive * (1.0 - baseAlpha));
-              oCtx.drawImage(sprite, xc - hs, y0, hs * 2, Math.max(1, stepH + 0.5));
+              this._drawPitchPulse(oCtx, xc, y0, hs * 2, Math.max(1, stepH + 0.5), width, segDrive);
             }
           }
         }
@@ -1457,8 +1517,8 @@ export class WaterfallVisualizer {
             const barHeight = rawAmp * maxBarHeight;
             const intensity = Math.max(0, Math.min(1, rawAmp * (this.energy / 20)));
 
-            const lutIdx = Math.max(0, Math.min(255, Math.round(((x + barW * 0.5) * invW) * 255)));
-            const [baseR, baseG, baseB] = DULLSHARK_FFT_LUT[lutIdx];
+            const tx = (x + barW * 0.5) * invW;
+            const [baseR, baseG, baseB] = sampleDullSharkCycleLut(tx * 0.44 - this.colorScrollPhase);
             // Scale smoothly from subdued deep gradient tint at low intensity to vivid DullShark glow at high intensity
             const gain = Math.sqrt(0.08 + 0.76 * intensity);
             const r = Math.min(255, Math.round(baseR * gain));
@@ -1492,11 +1552,10 @@ export class WaterfallVisualizer {
           ctx.fillRect(bounds.x, height - 5, bounds.width, 5);
         } else if (this.showF0 && onset.type === this.f0Mode) {
           const xCenter = freqToX(onset.pitchHz, width);
-          const sprite = this._getPitchPulseSprite(onsetDrive);
           ctx.save();
           ctx.globalCompositeOperation = 'screen';
           ctx.globalAlpha = flashAlpha;
-          ctx.drawImage(sprite, xCenter - 16, height - 6, 32, 6);
+          this._drawPitchPulse(ctx, xCenter, height - 6, 32, 6, width, onsetDrive);
           ctx.restore();
         }
       }
@@ -1596,27 +1655,47 @@ export class WaterfallVisualizer {
         const detStrength = Math.max(0, Math.min(1, (conf - 0.40) / 0.55));
         const confAlpha = Math.min(1.0, 0.65 + 0.35 * detStrength);
 
+        const invW = 1 / Math.max(1, width);
+        const pitchBaseAtX = (xPos) => {
+          const tx = Math.max(0, Math.min(1, xPos * invW));
+          return sampleDullSharkLinearLut(tx * 0.44 - this.colorScrollPhase);
+        };
+
         let outerStyle;
         let innerStyle;
         let peakDrive = 0;
         if (spanY <= 10) {
           const td = computeTraceDrive(driveProfile.sampleAtY(0.5 * (minY + maxY)), detStrength);
           peakDrive = td;
-          const mRgb = this._hdrSensorRgb(Math.pow(2, 1.35 + td * 2.8), MAGENTA_BASE, this._hdrRgbScratch);
-          const cRgb = this._hdrSensorRgb(Math.pow(2, 2.5 + td * 3.8), MAGENTA_BASE, this._hdrRgbScratch2);
+          const midX = 0.5 * (samples[0].x + samples[samples.length - 1].x);
+          const baseRgb = pitchBaseAtX(midX);
+          const mRgb = this._hdrSensorRgb(Math.pow(2, 1.35 + td * 2.8), baseRgb, this._hdrRgbScratch);
+          const cRgb = this._hdrSensorRgb(Math.pow(2, 2.5 + td * 3.8), baseRgb, this._hdrRgbScratch2);
           outerStyle = `rgba(${mRgb[0]}, ${mRgb[1]}, ${mRgb[2]}, ${(0.92 * confAlpha).toFixed(3)})`;
           innerStyle = `rgba(${cRgb[0]}, ${cRgb[1]}, ${cRgb[2]}, ${(0.88 + 0.12 * td).toFixed(3)})`;
         } else {
           const stops = Math.max(2, Math.min(24, Math.ceil(spanY / 12)));
           const outerGrad = ctx.createLinearGradient(0, minY, 0, maxY);
           const innerGrad = ctx.createLinearGradient(0, minY, 0, maxY);
+          let sIdx = 0;
+          const lastIdx = samples.length - 1;
           for (let s = 0; s <= stops; s++) {
             const frac = s / stops;
             const ySample = minY + frac * spanY;
+            while (sIdx < lastIdx - 1 && samples[sIdx + 1].y < ySample) {
+              sIdx++;
+            }
+            const pA = samples[sIdx];
+            const pB = samples[Math.min(lastIdx, sIdx + 1)];
+            const segDy = pB.y - pA.y;
+            const segT = segDy > 1e-4 ? Math.max(0, Math.min(1, (ySample - pA.y) / segDy)) : 0;
+            const xAtY = pA.x + (pB.x - pA.x) * segT;
+            const baseRgb = pitchBaseAtX(xAtY);
+
             const td = computeTraceDrive(driveProfile.sampleAtY(ySample), detStrength);
             if (td > peakDrive) peakDrive = td;
-            const mRgb = this._hdrSensorRgb(Math.pow(2, 1.35 + td * 2.8), MAGENTA_BASE, this._hdrRgbScratch);
-            const cRgb = this._hdrSensorRgb(Math.pow(2, 2.5 + td * 3.8), MAGENTA_BASE, this._hdrRgbScratch2);
+            const mRgb = this._hdrSensorRgb(Math.pow(2, 1.35 + td * 2.8), baseRgb, this._hdrRgbScratch);
+            const cRgb = this._hdrSensorRgb(Math.pow(2, 2.5 + td * 3.8), baseRgb, this._hdrRgbScratch2);
             outerGrad.addColorStop(frac, `rgba(${mRgb[0]}, ${mRgb[1]}, ${mRgb[2]}, ${(0.92 * confAlpha).toFixed(3)})`);
             innerGrad.addColorStop(frac, `rgba(${cRgb[0]}, ${cRgb[1]}, ${cRgb[2]}, ${(0.88 + 0.12 * td).toFixed(3)})`);
           }
@@ -1628,16 +1707,16 @@ export class WaterfallVisualizer {
         this._traceSmoothContour(ctx, samples);
 
         // 1) Dark separation halo: keeps the pitch curve legible over bright green notes & bloom
-        ctx.strokeStyle = `rgba(14, 5, 22, ${(0.58 * confAlpha).toFixed(3)})`;
+        ctx.strokeStyle = `rgba(10, 12, 24, ${(0.62 * confAlpha).toFixed(3)})`;
         ctx.lineWidth = 4.6;
         ctx.stroke();
 
-        // 2) Vivid electric-magenta outer contour stroke
+        // 2) Vivid cycling DullShark outer contour stroke
         ctx.strokeStyle = outerStyle;
         ctx.lineWidth = 2.4 + 0.85 * peakDrive;
         ctx.stroke();
 
-        // 3) Razor-sharp bright inner filament (glowing pink off-beat -> searing white on wavefront)
+        // 3) Razor-sharp bright inner filament (glowing pitch hue off-beat -> searing white on wavefront)
         ctx.strokeStyle = innerStyle;
         ctx.lineWidth = 1.1 + 0.35 * peakDrive;
         ctx.stroke();
@@ -1646,8 +1725,9 @@ export class WaterfallVisualizer {
         if (isActive) {
           const tip = samples[samples.length - 1];
           const tipDrive = computeTraceDrive(driveProfile.sampleAtY(tip.y), detStrength);
-          const [mr, mg, mb] = this._hdrSensorRgb(Math.pow(2, 1.35 + tipDrive * 2.8), MAGENTA_BASE, this._hdrRgbScratch);
-          const [cr, cg, cb] = this._hdrSensorRgb(Math.pow(2, 2.5 + tipDrive * 3.8), MAGENTA_BASE, this._hdrRgbScratch2);
+          const tipBase = pitchBaseAtX(tip.x);
+          const [mr, mg, mb] = this._hdrSensorRgb(Math.pow(2, 1.35 + tipDrive * 2.8), tipBase, this._hdrRgbScratch);
+          const [cr, cg, cb] = this._hdrSensorRgb(Math.pow(2, 2.5 + tipDrive * 3.8), tipBase, this._hdrRgbScratch2);
           const radius = 3.2 + 1.6 * tipDrive;
           ctx.save();
           ctx.globalCompositeOperation = 'lighter';
