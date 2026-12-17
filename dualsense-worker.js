@@ -152,6 +152,84 @@ function resampleStereoLinear(input, inputFrames, output, outputFrames) {
   }
 }
 
+// --- ITU-R BS.1770-4 K-Weighted 400 ms Momentary LUFS Meter (48 kHz) ---
+// Used to drive the radial sound triangles in the motion inputs display with perceptual loudness.
+function createKWeightingBiquad(b0, b1, b2, a1, a2) {
+  return { b0, b1, b2, a1, a2, x1: 0, x2: 0, y1: 0, y2: 0 };
+}
+function resetBiquad(f) {
+  f.x1 = 0; f.x2 = 0; f.y1 = 0; f.y2 = 0;
+}
+function stepBiquad(f, x) {
+  const y = f.b0 * x + f.b1 * f.x1 + f.b2 * f.x2 - f.a1 * f.y1 - f.a2 * f.y2;
+  f.x2 = f.x1; f.x1 = x;
+  f.y2 = f.y1; f.y1 = y;
+  return y;
+}
+function createKWeighting48k() {
+  return [
+    // Stage 1: pre-filter high-shelf (+4 dB @ ~1681 Hz)
+    createKWeightingBiquad(1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585),
+    // Stage 2: RLB high-pass (~38 Hz)
+    createKWeightingBiquad(1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621),
+  ];
+}
+
+const LUFS_BLOCK_FRAMES = 480; // 10 ms @ 48 kHz
+const LUFS_MOMENTARY_BLOCKS = 40; // 40 x 10 ms = 400 ms ITU-R BS.1770 Momentary window
+const lufsFiltL = createKWeighting48k();
+const lufsFiltR = createKWeighting48k();
+const lufsBlocks = new Float32Array(LUFS_MOMENTARY_BLOCKS);
+let lufsBlockPos = 0;
+let lufsBlockFilled = 0;
+let lufsBlockCount = 0;
+let lufsSumSqL = 0;
+let lufsSumSqR = 0;
+let momentaryLufs = -70;
+
+function resetMomentaryLufs() {
+  resetBiquad(lufsFiltL[0]); resetBiquad(lufsFiltL[1]);
+  resetBiquad(lufsFiltR[0]); resetBiquad(lufsFiltR[1]);
+  lufsBlocks.fill(0);
+  lufsBlockPos = 0;
+  lufsBlockFilled = 0;
+  lufsBlockCount = 0;
+  lufsSumSqL = 0;
+  lufsSumSqR = 0;
+  momentaryLufs = -70;
+}
+
+function feedMomentaryLufs(stereoInterleaved, sampleCount) {
+  const len = Math.min(sampleCount, stereoInterleaved.length);
+  const fL0 = lufsFiltL[0], fL1 = lufsFiltL[1];
+  const fR0 = lufsFiltR[0], fR1 = lufsFiltR[1];
+  let updated = false;
+  for (let i = 0; i + 1 < len; i += 2) {
+    const kl = stepBiquad(fL1, stepBiquad(fL0, stereoInterleaved[i]));
+    const kr = stepBiquad(fR1, stepBiquad(fR0, stereoInterleaved[i + 1]));
+    lufsSumSqL += kl * kl;
+    lufsSumSqR += kr * kr;
+    lufsBlockCount++;
+    if (lufsBlockCount >= LUFS_BLOCK_FRAMES) {
+      // ITU-R BS.1770-4 stereo sum of channel mean-squares (G_L = G_R = 1.0)
+      lufsBlocks[lufsBlockPos] = (lufsSumSqL + lufsSumSqR) / lufsBlockCount;
+      lufsBlockPos = (lufsBlockPos + 1) % LUFS_MOMENTARY_BLOCKS;
+      if (lufsBlockFilled < LUFS_MOMENTARY_BLOCKS) lufsBlockFilled++;
+      lufsSumSqL = 0;
+      lufsSumSqR = 0;
+      lufsBlockCount = 0;
+      updated = true;
+    }
+  }
+  if (updated && lufsBlockFilled > 0) {
+    let sum = 0;
+    for (let i = 0; i < lufsBlockFilled; i++) sum += lufsBlocks[i];
+    const meanSq = sum / LUFS_MOMENTARY_BLOCKS;
+    momentaryLufs = meanSq > 1e-10 ? Math.max(-70, -0.691 + 10 * Math.log10(meanSq)) : -70;
+  }
+  return momentaryLufs;
+}
+
 let latestFeedback = {
   soundLevel: 0,
   soundLeft: 0,
@@ -161,7 +239,7 @@ let latestFeedback = {
   hapticRight: 0,
 };
 
-function buildAudioReportIntoSlot(slotIndex, encodedA, encodedB, pcmFrame, inputFrames, { recordFeedback = true } = {}) {
+function buildAudioReportIntoSlot(slotIndex, encodedA, encodedB, pcmFrame, inputFrames, { recordFeedback = true, soundPcm = null } = {}) {
   const framesPerPacket = controls.framesPerPacket === 1 ? 1 : 2;
   const report = framesPerPacket === 1 ? singleRingBuffers[slotIndex] : ringBuffers[slotIndex];
   const lights = controls.isLightsEnabled
@@ -185,31 +263,39 @@ function buildAudioReportIntoSlot(slotIndex, encodedA, encodedB, pcmFrame, input
 
   metrics.energy.push(totalEnergy);
 
-  let pcmRms = 0;
+  let soundLufsLevel = 0;
   let pcmRmsL = 0;
   let pcmRmsR = 0;
-  const sampleCount = inputFrames > 0 && pcmFrame ? Math.min(inputFrames * 2, pcmFrame.length) : (pcmFrame ? pcmFrame.length : 0);
-  if (pcmFrame && sampleCount > 1 && controls.isSoundEnabled && controls.currentVolume > 0) {
+  const audioSrc = soundPcm || pcmFrame;
+  const sampleCount = inputFrames > 0 && audioSrc ? Math.min(inputFrames * 2, audioSrc.length) : (audioSrc ? audioSrc.length : 0);
+  if (audioSrc && sampleCount > 1 && controls.isSoundEnabled && controls.currentVolume > 0) {
+    const lufs = feedMomentaryLufs(audioSrc, sampleCount);
+    const vol = controls.currentVolume / 100;
+    const effectiveLufs = lufs + 20 * Math.log10(Math.max(1e-4, vol));
+    // Map perceptual Momentary LUFS (-52 .. -4 LUFS) smoothly to [0, 1] for radial sound triangles
+    soundLufsLevel = Math.max(0, Math.min(1, (effectiveLufs + 52) / 48));
+
     let sumSqL = 0;
     let sumSqR = 0;
     const step = 8;
     let samples = 0;
     for (let i = 0; i + 1 < sampleCount; i += step) {
-      const vl = pcmFrame[i];
-      const vr = pcmFrame[i + 1];
+      const vl = audioSrc[i];
+      const vr = audioSrc[i + 1];
       sumSqL += vl * vl;
       sumSqR += vr * vr;
       samples++;
     }
-    const volScale = 2.5 * (controls.currentVolume / 100);
+    const volScale = 2.5 * vol;
     pcmRmsL = Math.min(1.0, Math.sqrt(sumSqL / (samples || 1)) * volScale);
     pcmRmsR = Math.min(1.0, Math.sqrt(sumSqR / (samples || 1)) * volScale);
-    pcmRms = Math.min(1.0, Math.sqrt((sumSqL + sumSqR) / (2 * (samples || 1))) * volScale);
+  } else {
+    resetMomentaryLufs();
   }
 
   const totalHapticPairs = framesPerPacket === 1 ? 32 : 64;
   latestFeedback = {
-    soundLevel: pcmRms,
+    soundLevel: soundLufsLevel,
     soundLeft: pcmRmsL,
     soundRight: pcmRmsR,
     audioTarget: controls.currentTarget,
@@ -254,6 +340,7 @@ function stopAudioSendLoop({ flushState = true } = {}) {
   ringReadIndex = 0;
   ringWriteIndex = 0;
   lastAudioReportTimestamp = null;
+  resetMomentaryLufs();
   latestFeedback = {
     soundLevel: 0,
     soundLeft: 0,
@@ -304,11 +391,31 @@ function runSerializedSend(fn) {
   return next;
 }
 
+function withTimeout(promise, ms, fallbackValue = null) {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallbackValue), ms);
+    }),
+  ]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
 async function sendStateReportDirect(device = hidDevice) {
   if (!device || !device.opened) return false;
   writeStateReport(stateReportBuffer, getNextSequenceByte(), getCurrentStateOptions());
   try {
-    await device.sendReport(STATE_REPORT_ID, stateReportPayload);
+    const res = await withTimeout(
+      device.sendReport(STATE_REPORT_ID, stateReportPayload).then(() => true),
+      1500,
+      false
+    );
+    if (!res) {
+      console.log('Send state report timed out');
+      return false;
+    }
     ++metrics.stateReportsSent;
     lastStateReportTimestamp = Date.now();
     return true;
@@ -320,15 +427,19 @@ async function sendStateReportDirect(device = hidDevice) {
 
 function triggerIdleStateFlush() {
   if (idleStateFlushScheduled || isAudioLoopRunning) return;
+  const gen = initHidGeneration;
   idleStateFlushScheduled = true;
   runSerializedSend(async () => {
     try {
-      while (stateReportDirty && !isAudioLoopRunning && hidDevice && hidDevice.opened) {
+      while (gen === initHidGeneration && stateReportDirty && !isAudioLoopRunning && hidDevice && hidDevice.opened) {
         stateReportDirty = false;
-        await sendStateReportDirect(hidDevice);
+        const ok = await sendStateReportDirect(hidDevice);
+        if (!ok) break;
       }
     } finally {
-      idleStateFlushScheduled = false;
+      if (gen === initHidGeneration) {
+        idleStateFlushScheduled = false;
+      }
     }
   });
 }
@@ -507,6 +618,9 @@ self.onmessage = async (e) => {
     const gen = ++initHidGeneration;
     const requestId = e.data.requestId;
     const nextControls = e.data.controls;
+    // Detach from any hung sendReport promise belonging to a previously disconnected BT device
+    sendReportChain = Promise.resolve();
+    idleStateFlushScheduled = false;
     hidLifecycleQueue = hidLifecycleQueue.then(async () => {
       let ok = false;
       let candidateDevice = null;
@@ -514,22 +628,30 @@ self.onmessage = async (e) => {
         if (nextControls) {
           controls = { ...controls, ...nextControls };
         }
-        const devices = (await navigator.hid.getDevices()).filter(isDualSenseBluetooth);
+        // Retry briefly if worker's navigator.hid.getDevices() lags behind main thread's connect event
+        let devices = [];
+        for (let attempt = 0; attempt < 6; attempt++) {
+          if (gen !== initHidGeneration) break;
+          devices = (await navigator.hid.getDevices()).filter(isDualSenseBluetooth);
+          if (devices.length > 0) break;
+          await new Promise((r) => setTimeout(r, 120));
+        }
         if (gen === initHidGeneration && devices.length > 0) {
           const device = devices[0];
           candidateDevice = device;
           if (!device.opened) {
-            await device.open();
+            await withTimeout(device.open(), 2500, null);
           }
           if (gen === initHidGeneration && device.opened) {
             imuCalibration = null;
             try {
-              const calReport = await device.receiveFeatureReport(0x05);
-              imuCalibration = parseCalibrationReport(calReport);
+              const calReport = await withTimeout(device.receiveFeatureReport(0x05), 1200, null);
+              if (calReport) imuCalibration = parseCalibrationReport(calReport);
             } catch (err) {}
 
             // Send initial state-report handshake before exposing `hidDevice` to the audio loop,
             // so audio routing/volume/LEDs initialize cleanly before 0x39 packets arrive.
+            sendReportChain = Promise.resolve();
             for (let i = 0; i < 3; i++) {
               if (gen !== initHidGeneration || !device.opened) break;
               const sent = await runSerializedSend(() => sendStateReportDirect(device));
@@ -553,7 +675,7 @@ self.onmessage = async (e) => {
       } finally {
         if (!ok && candidateDevice && candidateDevice.opened && candidateDevice !== hidDevice) {
           try {
-            await candidateDevice.close();
+            await withTimeout(candidateDevice.close(), 1000, null);
           } catch (err) {}
         }
         self.postMessage({ status: 'hid-ready', ok, requestId });
@@ -567,6 +689,10 @@ self.onmessage = async (e) => {
     initHidGeneration++;
     stopAudioSendLoop({ flushState: false });
     stateReportDirty = false;
+    // Reset sendReportChain immediately so an in-flight idle LED write on the dead BT handle
+    // can never block a future reconnect's init-hid handshake.
+    sendReportChain = Promise.resolve();
+    idleStateFlushScheduled = false;
     hidLifecycleQueue = hidLifecycleQueue.then(async () => {
       const oldDevice = hidDevice;
       hidDevice = null;
@@ -574,7 +700,7 @@ self.onmessage = async (e) => {
         oldDevice.removeEventListener('inputreport', onInputReport);
         if (oldDevice.opened) {
           try {
-            await oldDevice.close();
+            await withTimeout(oldDevice.close(), 1000, null);
           } catch (err) {}
         }
       }
@@ -661,7 +787,7 @@ self.onmessage = async (e) => {
           encodedB = encoder.encodeFloat(frameB);
         }
 
-        enqueueAudioReport(encodedA, encodedB, hapticPcm, inputFrames);
+        enqueueAudioReport(encodedA, encodedB, hapticPcm, inputFrames, { soundPcm: pcm });
 
         if (!isAudioLoopRunning && ringCount >= 1) {
           startAudioSendLoop({ immediate: needsSingleFramePreroll });

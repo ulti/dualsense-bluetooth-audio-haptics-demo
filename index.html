@@ -59,7 +59,7 @@
     <header>
       <h1 class="brand-logo-heading">
         <span class="sr-only">DullShark</span>
-        <canvas id="brand-logo-canvas" class="brand-logo-canvas" aria-hidden="true"></canvas>
+        <canvas id="brand-logo-canvas" class="brand-logo-canvas" data-pointer-interactive="true"></canvas>
       </h1>
     </header>
 
@@ -142,15 +142,38 @@
           </div>
         </div>
 
-        <button id="toggle-lights-btn" class="btn audio-toggle-btn audio-tile--lights" aria-pressed="true">
-          <span class="lights-tile-header">
-            <span class="spectrum-toggle-switch" aria-hidden="true"></span>
-            <span class="tile-toggle-title">Lights</span>
-          </span>
-          <span class="lights-lane-well" aria-hidden="true">
+        <div id="lights-tile" class="tile-carved audio-tile--lights is-enabled">
+          <button id="toggle-lights-btn" class="btn audio-toggle-btn" aria-pressed="true"><span class="spectrum-toggle-switch" aria-hidden="true"></span><span class="tile-toggle-title">Lights</span></button>
+          <button
+            id="lights-lane-expand-btn"
+            type="button"
+            class="lights-lane-well lights-lane-btn"
+            data-dpad-control="true"
+            data-haptic="custom"
+            aria-pressed="false"
+            aria-label="Expand lights display"
+          >
             <canvas id="lights-lane-canvas"></canvas>
-          </span>
-        </button>
+            <span class="lights-expand-overlay" aria-hidden="true">
+              <svg id="lights-expand-overlay-svg" class="lights-expand-overlay-svg" preserveAspectRatio="none">
+                <defs>
+                  <radialGradient id="lights-expand-grad" cx="50%" cy="50%" r="72%">
+                    <stop offset="0%" stop-color="rgba(16, 185, 129, 0.74)" />
+                    <stop offset="100%" stop-color="rgba(6, 95, 70, 0.88)" />
+                  </radialGradient>
+                  <mask id="lights-expand-cutout-mask">
+                    <rect class="lights-expand-mask-bg" x="0" y="0" width="100%" height="100%" fill="white" />
+                    <g class="lights-corner-tri lights-corner-tri--tl"><polygon fill="black" /></g>
+                    <g class="lights-corner-tri lights-corner-tri--tr"><polygon fill="black" /></g>
+                    <g class="lights-corner-tri lights-corner-tri--bl"><polygon fill="black" /></g>
+                    <g class="lights-corner-tri lights-corner-tri--br"><polygon fill="black" /></g>
+                  </mask>
+                </defs>
+                <rect class="lights-expand-fill" x="0" y="0" width="100%" height="100%" fill="url(#lights-expand-grad)" mask="url(#lights-expand-cutout-mask)" />
+              </svg>
+            </span>
+          </button>
+        </div>
 
         <!-- Row 2: FFT | Beats | Notes | Frequency -->
         <div class="tile-carved spectrum-tile spectrum-tile--fft">
@@ -205,6 +228,77 @@
             <option value="swift-f0" selected>SwiftF0</option>
             <option value="fcpe">FCPE</option>
             <option value="rmvpe">RMVPE</option>
+          </select>
+        </div>
+
+        <!-- Row 3: Speech | Vocals | Chords | Instruments -->
+        <div class="tile-carved spectrum-tile mir-tile spectrum-tile--speech">
+          <label class="spectrum-tile-btn" for="toggle-speech-cb">
+            <input type="checkbox" id="toggle-speech-cb" class="sr-only" checked>
+            <span class="spectrum-toggle-switch" aria-hidden="true"></span>
+            <span class="spectrum-toggle-label">Speech</span>
+            <span id="speech-badge-val" class="spectrum-tile-badge" aria-live="polite"></span>
+          </label>
+          <span class="mir-viz-well" aria-hidden="true">
+            <canvas id="mir-speech-canvas" class="mir-viz-canvas"></canvas>
+          </span>
+          <select id="speech-mode-select" class="spectrum-select-pill" aria-label="Speech detection model">
+            <option value="firered-speech" selected>FireRedVAD AED</option>
+            <option value="silero-vad">Silero VAD v5</option>
+            <option value="yamnet-speech">YAMNet Speech</option>
+            <option value="dsp-vad">Formant + Mod VAD</option>
+          </select>
+        </div>
+
+        <div class="tile-carved spectrum-tile mir-tile spectrum-tile--vocals">
+          <label class="spectrum-tile-btn" for="toggle-vocals-cb">
+            <input type="checkbox" id="toggle-vocals-cb" class="sr-only" checked>
+            <span class="spectrum-toggle-switch" aria-hidden="true"></span>
+            <span class="spectrum-toggle-label">Vocals</span>
+            <span id="vocals-badge-val" class="spectrum-tile-badge" aria-live="polite"></span>
+          </label>
+          <span class="mir-viz-well" aria-hidden="true">
+            <canvas id="mir-vocals-canvas" class="mir-viz-canvas"></canvas>
+          </span>
+          <select id="vocals-mode-select" class="spectrum-select-pill" aria-label="Vocal detection model">
+            <option value="firered-vocals" selected>FireRedVAD AED</option>
+            <option value="dsp-mid-side">Mid/Side + Formant</option>
+            <option value="dsp-formant">Harmonic Formant</option>
+            <option value="yamnet-vocals">YAMNet Vocals</option>
+          </select>
+        </div>
+
+        <div class="tile-carved spectrum-tile mir-tile spectrum-tile--chords">
+          <label class="spectrum-tile-btn" for="toggle-chords-cb">
+            <input type="checkbox" id="toggle-chords-cb" class="sr-only" checked>
+            <span class="spectrum-toggle-switch" aria-hidden="true"></span>
+            <span class="spectrum-toggle-label">Chords</span>
+            <span id="chords-badge-val" class="spectrum-tile-badge" aria-live="polite"></span>
+          </label>
+          <span class="mir-viz-well" aria-hidden="true">
+            <canvas id="mir-chords-canvas" class="mir-viz-canvas"></canvas>
+          </span>
+          <select id="chords-mode-select" class="spectrum-select-pill" aria-label="Chord and key detection model">
+            <option value="chroma-hmm" selected>Chroma HMM (7ths)</option>
+            <option value="chroma-triads">Fast Triads</option>
+            <option value="bass-chroma">Bass-Weighted</option>
+          </select>
+        </div>
+
+        <div class="tile-carved spectrum-tile mir-tile spectrum-tile--events">
+          <label class="spectrum-tile-btn" for="toggle-events-cb">
+            <input type="checkbox" id="toggle-events-cb" class="sr-only" checked>
+            <span class="spectrum-toggle-switch" aria-hidden="true"></span>
+            <span class="spectrum-toggle-label">Instruments</span>
+            <span id="events-badge-val" class="spectrum-tile-badge" aria-live="polite"></span>
+          </label>
+          <span class="mir-viz-well" aria-hidden="true">
+            <canvas id="mir-events-canvas" class="mir-viz-canvas"></canvas>
+          </span>
+          <select id="events-mode-select" class="spectrum-select-pill" aria-label="Instrument and event detection model">
+            <option value="yamnet-all" selected>YAMNet All 521</option>
+            <option value="yamnet-instruments">YAMNet Instruments</option>
+            <option value="dsp-timbre">DSP Band Energy</option>
           </select>
         </div>
       </div>

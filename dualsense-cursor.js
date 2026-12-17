@@ -852,15 +852,42 @@ export class DualSenseCursor {
     }
   }
 
-  _moveSelectMenuHighlight(delta, snapCursor = true, closeAtFirstOnUp = true) {
+  _moveSelectMenuHighlight(delta, snapCursor = true, closeAtEdge = true) {
     if (!this._selectMenu || delta === 0) return false;
-    const { items, activeIndex } = this._selectMenu;
+    const { items, activeIndex, selectEl } = this._selectMenu;
     if (items.length === 0) return false;
     const firstEnabled = items.findIndex((it) => !it.disabled);
     if (delta < 0 && (activeIndex <= firstEnabled || firstEnabled < 0)) {
-      if (closeAtFirstOnUp) {
+      if (closeAtEdge) {
         this._closeSelectMenu(snapCursor);
         return true;
+      }
+      return false;
+    }
+    let lastEnabled = -1;
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (!items[i].disabled) {
+        lastEnabled = i;
+        break;
+      }
+    }
+    if (delta > 0 && (activeIndex >= lastEnabled || lastEnabled < 0)) {
+      if (closeAtEdge) {
+        const rows = this._getDpadRows();
+        const loc = this._locateDpadNode(rows, selectEl);
+        if (loc && loc.rowIdx + 1 < rows.length) {
+          const selRect = selectEl.getBoundingClientRect();
+          const preferredX =
+            this._dpadPreferredX !== null
+              ? this._dpadPreferredX
+              : selRect.left + selRect.width * 0.5;
+          const destEntry = this._pickClosestEntryInRow(rows[loc.rowIdx + 1], preferredX);
+          this._closeSelectMenu(false);
+          if (destEntry) {
+            this._snapToDpadNode(destEntry, -1, { updatePreferredX: false });
+          }
+          return true;
+        }
       }
       return false;
     }
@@ -1038,7 +1065,7 @@ export class DualSenseCursor {
           if (!this._isVisibleEnabled(headerEl)) continue;
           const controls = Array.from(
             child.querySelectorAll(
-              '[data-lr-toggle="true"]:not(:disabled), [role="radiogroup"], [role="slider"]:not([aria-disabled="true"]), input[type="range"]:not(:disabled), select:not(:disabled)'
+              '[data-lr-toggle="true"]:not(:disabled), [data-dpad-control="true"]:not(:disabled), [role="radiogroup"], [role="slider"]:not([aria-disabled="true"]), input[type="range"]:not(:disabled), select:not(:disabled)'
             )
           ).filter((c) => this._isVisibleEnabled(c));
           entries.push({ tileEl: child, headerEl, controls, top: rect.top, left: rect.left });
@@ -1108,8 +1135,12 @@ export class DualSenseCursor {
 
   _snapToDpadNode(entry, ctrlIdx, { updatePreferredX = false } = {}) {
     if (!entry) return;
-    const tileRect = entry.tileEl.getBoundingClientRect();
+    let tileRect = entry.tileEl.getBoundingClientRect();
     if (tileRect.width <= 0 || tileRect.height <= 0) return;
+    if (tileRect.top < 8 || tileRect.bottom > window.innerHeight - 8) {
+      entry.tileEl.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+      tileRect = entry.tileEl.getBoundingClientRect();
+    }
 
     this._dpadVerticalJump = !updatePreferredX;
     if (ctrlIdx >= 0 && ctrlIdx < entry.controls.length) {

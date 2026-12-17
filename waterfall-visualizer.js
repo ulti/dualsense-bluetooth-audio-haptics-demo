@@ -1,67 +1,67 @@
 import { freqToX, midiToXBounds, FREQ_MIN, FREQ_MAX, LOG_DENOM, PIANO_MIN_MIDI, PIANO_MAX_MIDI, NoteVisual } from './pitch-utils.js';
+import { DEFAULT_COLORMAP_STOPS } from './colormaps.js';
 
 const BLACK_KEY_CLASSES = new Set([1, 3, 6, 8, 10]);
-const SEMITONE_DOWN = Math.pow(2, -0.5 / 12);
-const SEMITONE_UP = Math.pow(2, 0.5 / 12);
+const SEMITONE_SPAN_NORM = Math.log10(Math.pow(2, 1 / 12)) / LOG_DENOM; // exact constant fraction of canvas width per semitone
 const NOTE_GREEN_BASE = [0.012, 1.0, 0.14];
-const SPECTRO_RGB = Array.from({ length: 256 }, (_, b) => {
-  const lum = Math.round(15 + (b / 255) * 125);
+const FFT_ALPHA_LUT = Float32Array.from({ length: 256 }, (_, b) => Math.min(1.0, Math.pow(b / 255, 0.55) * 0.95));
+const FFT_BAR_BUCKETS = 16;
+const SPECTRO_BUCKETS = 32;
+const SPECTRO_BUCKET_RGB = Array.from({ length: SPECTRO_BUCKETS }, (_, b) => {
+  const lum = Math.round(15 + ((b + 0.5) / SPECTRO_BUCKETS) * 125);
   return `rgb(${lum}, ${lum}, ${lum})`;
 });
-// Precomputed 256-stop non-backtracking DullShark cycle LUT (exact match to title & LED color loop)
-const DULLSHARK_CYCLE_LUT = Array.from({ length: 256 }, (_, idx) => {
-  const t = idx / 256;
-  const stops = [
-    [0.00, [0, 215, 255]],   // Electric cyan
-    [0.14, [0, 96, 255]],    // Electric cobalt blue
-    [0.28, [160, 0, 255]],   // Vivid violet
-    [0.44, [255, 0, 132]],   // Hot DullShark pink
-    [0.60, [232, 0, 44]],    // Neon ruby crimson
-    [0.74, [32, 18, 128]],   // Deep abyssal ocean trough
-    [0.87, [0, 224, 188]],   // Electric aqua-teal
-    [1.00, [0, 215, 255]],   // Seamless wrap back to electric cyan
-  ];
-  for (let i = 0; i < stops.length - 1; i++) {
-    const [t0, c0] = stops[i];
-    const [t1, c1] = stops[i + 1];
-    if (t <= t1 || i === stops.length - 2) {
-      const f = Math.max(0, Math.min(1, (t - t0) / Math.max(1e-6, t1 - t0)));
-      const br = c0[0] + (c1[0] - c0[0]) * f;
-      const bg = c0[1] + (c1[1] - c0[1]) * f;
-      const bb = c0[2] + (c1[2] - c0[2]) * f;
-      const maxCh = Math.max(br, bg, bb, 1);
-      const floorBoost = maxCh < 165 ? 165 / maxCh : 1;
-      return [
-        Math.min(255, br * floorBoost),
-        Math.min(255, bg * floorBoost),
-        Math.min(255, bb * floorBoost),
-      ];
+
+// Build 256-stop sRGB & linear-light chromaticity LUTs for any 8-stop cycling colormap
+function buildColormapLuts(stops) {
+  const list = Array.isArray(stops) && stops.length >= 2 ? stops : DEFAULT_COLORMAP_STOPS;
+  const srgbLut = Array.from({ length: 256 }, (_, idx) => {
+    const t = idx / 256;
+    for (let i = 0; i < list.length - 1; i++) {
+      const [t0, c0] = list[i];
+      const [t1, c1] = list[i + 1];
+      if (t <= t1 || i === list.length - 2) {
+        const f = Math.max(0, Math.min(1, (t - t0) / Math.max(1e-6, t1 - t0)));
+        const br = c0[0] + (c1[0] - c0[0]) * f;
+        const bg = c0[1] + (c1[1] - c0[1]) * f;
+        const bb = c0[2] + (c1[2] - c0[2]) * f;
+        const maxCh = Math.max(br, bg, bb, 1);
+        const floorBoost = maxCh < 165 ? 165 / maxCh : 1;
+        return [
+          Math.min(255, br * floorBoost),
+          Math.min(255, bg * floorBoost),
+          Math.min(255, bb * floorBoost),
+        ];
+      }
     }
-  }
-  return [0, 215, 255];
-});
+    return [...list[0][1]];
+  });
+
+  const linearLut = srgbLut.map(([r, g, b]) => {
+    const lr = Math.pow(r / 255, 2.2);
+    const lg = Math.pow(g / 255, 2.2);
+    const lb = Math.pow(b / 255, 2.2);
+    const peak = Math.max(lr, lg, lb, 1e-4);
+    return [
+      Math.max(0.014, lr / peak),
+      Math.max(0.014, lg / peak),
+      Math.max(0.014, lb / peak),
+    ];
+  });
+
+  return { srgbLut, linearLut };
+}
+
+let activeCycleLuts = buildColormapLuts(DEFAULT_COLORMAP_STOPS);
 
 function sampleDullSharkCycleLut(phase) {
   const t = ((phase % 1) + 1) % 1;
-  return DULLSHARK_CYCLE_LUT[Math.floor(t * 256) & 255];
+  return activeCycleLuts.srgbLut[Math.floor(t * 256) & 255];
 }
-
-// Normalized linear-light chromaticity LUT for HDR tone-mapped F0 pitch lines & Gaussian glow
-const DULLSHARK_CYCLE_LINEAR_LUT = DULLSHARK_CYCLE_LUT.map(([r, g, b]) => {
-  const lr = Math.pow(r / 255, 2.2);
-  const lg = Math.pow(g / 255, 2.2);
-  const lb = Math.pow(b / 255, 2.2);
-  const peak = Math.max(lr, lg, lb, 1e-4);
-  return [
-    Math.max(0.014, lr / peak),
-    Math.max(0.014, lg / peak),
-    Math.max(0.014, lb / peak),
-  ];
-});
 
 function sampleDullSharkLinearLut(phase) {
   const t = ((phase % 1) + 1) % 1;
-  return DULLSHARK_CYCLE_LINEAR_LUT[Math.floor(t * 256) & 255];
+  return activeCycleLuts.linearLut[Math.floor(t * 256) & 255];
 }
 
 export class WaterfallVisualizer {
@@ -117,15 +117,39 @@ export class WaterfallVisualizer {
     this.animationFrameId = null;
     this._lastRenderTime = 0;
 
-    // Offscreen scrolling grayscale spectrogram
+    // Offscreen scrolling grayscale spectrogram (GPU-resident circular ring buffer — zero self-blit & zero putImageData)
     this.spectroCanvas = document.createElement('canvas');
     this.spectroCtx = this.spectroCanvas.getContext('2d');
+    this.spectroWriteRow = 0;
+    this._spectroBucketX = Array.from({ length: SPECTRO_BUCKETS }, () => new Int32Array(128 * 2));
+    this._spectroBucketCounts = new Int32Array(SPECTRO_BUCKETS);
     this.lastSpectroTime = null;
     this.spectroScrollAccum = 0;
+
+    // Cached CSS size updated via ResizeObserver to avoid synchronous layout reads inside rAF
+    this._cachedWidth = canvas ? canvas.clientWidth : 0;
+    this._cachedHeight = canvas ? canvas.clientHeight : 0;
+    if (canvas && typeof ResizeObserver !== 'undefined') {
+      this._canvasResizeObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const box = entry.contentRect;
+          if (box && box.width > 0 && box.height > 0) {
+            this._cachedWidth = Math.round(box.width);
+            this._cachedHeight = Math.round(box.height);
+          }
+        }
+      });
+      this._canvasResizeObserver.observe(canvas);
+    }
 
     // Reusable scratch state & bin-to-X LUT to avoid per-frame allocations/log10 churn
     this._hdrRgbScratch = [0, 0, 0];
     this._hdrRgbScratch2 = [0, 0, 0];
+    this._noteGradBuckets = new Array(12).fill(null);
+    this._fftBucketCoords = Array.from({ length: FFT_BAR_BUCKETS }, () => new Float32Array(256 * 3));
+    this._fftBucketCounts = new Int32Array(FFT_BAR_BUCKETS);
+    this._fftBucketAlphaSum = new Float32Array(FFT_BAR_BUCKETS);
+    this._fftBucketItems = new Int32Array(FFT_BAR_BUCKETS);
     this._driveSampleScratch = { impact: 0, anticipation: 0, intensity: 0, continuousDrive: 0, totalDrive: 0 };
     this._driveRows = Array.from({ length: 81 }, () => ({
       impact: 0,
@@ -151,9 +175,11 @@ export class WaterfallVisualizer {
     this.overlayCanvas = document.createElement('canvas');
     this.overlayCtx = this.overlayCanvas.getContext('2d');
 
-    // Half-res and quarter-res spectral-masked HDR bloom buffers for optical glare/bleed on beats
+    // Half-res spectral-masked HDR bloom buffer + 1/2-res Gaussian glare scratch + 1/4-res wide halo
     this.bloomCanvas = document.createElement('canvas');
     this.bloomCtx = this.bloomCanvas.getContext('2d');
+    this.bloomScratchCanvas = document.createElement('canvas');
+    this.bloomScratchCtx = this.bloomScratchCanvas.getContext('2d');
     this.bloomWideCanvas = document.createElement('canvas');
     this.bloomWideCtx = this.bloomWideCanvas.getContext('2d');
 
@@ -336,6 +362,14 @@ export class WaterfallVisualizer {
     if (next === this.pressedPianoMidi) return;
     this.pressedPianoMidi = next;
     this.renderPianoAxis();
+  }
+
+  setColormap(stops) {
+    activeCycleLuts = buildColormapLuts(stops);
+    this._pitchPulseSheet = null;
+    if (this.pressedPianoMidi !== null) {
+      this.renderPianoAxis();
+    }
   }
 
   setColorScrollPhase(phase) {
@@ -1068,6 +1102,7 @@ export class WaterfallVisualizer {
     this.beatStatus = 'ready';
     this.lastSpectroTime = null;
     this.spectroScrollAccum = 0;
+    this.spectroWriteRow = 0;
     this._lastRenderTime = 0;
     this._intensityFast = 0;
     this._intensitySlow = 0;
@@ -1084,8 +1119,29 @@ export class WaterfallVisualizer {
     if (this.bloomCtx && this.bloomCanvas.width > 0 && this.bloomCanvas.height > 0) {
       this.bloomCtx.clearRect(0, 0, this.bloomCanvas.width, this.bloomCanvas.height);
     }
+    if (this.bloomScratchCtx && this.bloomScratchCanvas.width > 0 && this.bloomScratchCanvas.height > 0) {
+      this.bloomScratchCtx.clearRect(0, 0, this.bloomScratchCanvas.width, this.bloomScratchCanvas.height);
+    }
     if (this.bloomWideCtx && this.bloomWideCanvas.width > 0 && this.bloomWideCanvas.height > 0) {
       this.bloomWideCtx.clearRect(0, 0, this.bloomWideCanvas.width, this.bloomWideCanvas.height);
+    }
+  }
+
+  /**
+   * Blit the most recent `visH` rows from the circular `spectroCanvas` ring buffer
+   * onto `targetCtx` at `(0, 0, dstW, dstH)` in at most two `drawImage` slices.
+   */
+  _blitSpectroVisible(targetCtx, srcW, visH, dstW, dstH) {
+    const spectroH = this.spectroCanvas.height;
+    if (srcW <= 0 || visH <= 0 || spectroH < visH) return;
+    const startRow = (this.spectroWriteRow - visH + spectroH) % spectroH;
+    const firstH = Math.min(visH, spectroH - startRow);
+    const secondH = visH - firstH;
+    const scaleY = dstH / visH;
+    const firstDstH = secondH > 0 ? firstH * scaleY : dstH;
+    targetCtx.drawImage(this.spectroCanvas, 0, startRow, srcW, firstH, 0, 0, dstW, firstDstH);
+    if (secondH > 0) {
+      targetCtx.drawImage(this.spectroCanvas, 0, 0, srcW, secondH, 0, firstDstH, dstW, dstH - firstDstH);
     }
   }
 
@@ -1108,8 +1164,8 @@ export class WaterfallVisualizer {
    * @param {number} intensityEnergy - Current audio intensity energy for FFT halo
    */
   render(currentAudioTime, intensityEnergy = 1.0) {
-    const width = this.canvas.clientWidth;
-    const height = this.canvas.clientHeight;
+    const width = this._cachedWidth > 0 ? this._cachedWidth : this.canvas.clientWidth;
+    const height = this._cachedHeight > 0 ? this._cachedHeight : this.canvas.clientHeight;
     if (width <= 0 || height <= 0) return;
 
     if (this.canvas.width !== width || this.canvas.height !== height) {
@@ -1130,13 +1186,14 @@ export class WaterfallVisualizer {
     const ctx = this.ctx;
     if (!ctx) return;
 
-    // 1. Background clear
-    ctx.fillStyle = 'rgb(15, 18, 30)';
-    ctx.fillRect(0, 0, width, height);
+    // 1. Background clear (only needed if spectrogram isn't ready to cover the canvas)
+    const hasSpectroData = Boolean(this.analyserNode && this.dataArray && this.spectroCtx);
+    if (!hasSpectroData) {
+      ctx.fillStyle = 'rgb(15, 18, 30)';
+      ctx.fillRect(0, 0, width, height);
+    }
 
-    // 1b. Scrolling Grayscale Spectrogram (behind FFT bars and pitch waterfall)
-    //     Stored in a taller history buffer (targetSpectroH) anchored at the bottom so
-    //     dragging the display taller immediately reveals recent spectrogram history without stretching.
+    // 1b. Scrolling Grayscale Spectrogram (circular ring buffer — zero self-blit copy)
     let binNextXLut = null;
     if (this.analyserNode && this.dataArray) {
       this.analyserNode.getByteFrequencyData(this.dataArray);
@@ -1153,15 +1210,18 @@ export class WaterfallVisualizer {
             prevCopy.height = oldH;
             const pCtx = prevCopy.getContext('2d');
             if (pCtx) {
-              pCtx.drawImage(this.spectroCanvas, 0, 0);
+              // Unwrap existing circular history into chronological top->bottom order
+              this._blitSpectroVisible(pCtx, oldW, oldH, oldW, oldH);
             }
           }
           this.spectroCanvas.width = width;
           this.spectroCanvas.height = targetSpectroH;
           this.spectroCtx.fillStyle = 'rgb(15, 18, 30)';
           this.spectroCtx.fillRect(0, 0, width, targetSpectroH);
+          this.spectroWriteRow = 0;
           if (prevCopy) {
-            // Anchor existing history to the bottom (now) at 1:1 vertical pixel scale
+            // Anchor existing history to the bottom (rows [targetSpectroH - oldH .. targetSpectroH - 1])
+            // so spectroWriteRow = 0 points cleanly to the oldest row and newest row is targetSpectroH - 1
             this.spectroCtx.drawImage(prevCopy, 0, 0, oldW, oldH, 0, targetSpectroH - oldH, width, oldH);
           } else {
             this.lastSpectroTime = now;
@@ -1181,16 +1241,23 @@ export class WaterfallVisualizer {
         if (shift >= 1) {
           this.spectroScrollAccum -= shift;
           const sCtx = this.spectroCtx;
-          if (shift < spectroH) {
-            sCtx.drawImage(this.spectroCanvas, 0, shift, width, spectroH - shift, 0, 0, width, spectroH - shift);
+          const rowsToWrite = Math.min(shift, spectroH);
+          const firstRowH = Math.min(rowsToWrite, spectroH - this.spectroWriteRow);
+          const secondRowH = rowsToWrite - firstRowH;
+
+          // Clear newly written ring-buffer strip(s) purely on GPU (no putImageData CPU-GPU sync!)
+          sCtx.fillStyle = 'rgb(15, 18, 30)';
+          sCtx.fillRect(0, this.spectroWriteRow, width, firstRowH);
+          if (secondRowH > 0) {
+            sCtx.fillRect(0, 0, width, secondRowH);
           }
+
+          const sBucketX = this._spectroBucketX;
+          const sBucketCounts = this._spectroBucketCounts;
+          sBucketCounts.fill(0);
 
           const minIndex = this._binMinIndex;
           const maxIndex = this._binMaxIndex;
-
-          sCtx.fillStyle = 'rgb(15, 18, 30)';
-          sCtx.fillRect(0, spectroH - shift, width, shift);
-
           let x = 0;
           let peakByte = 0;
           for (let i = minIndex; i < maxIndex; ++i) {
@@ -1199,18 +1266,47 @@ export class WaterfallVisualizer {
             const nextX = binNextXLut[i - minIndex];
             if (nextX > x || i === maxIndex - 1) {
               if (peakByte > 2) {
-                sCtx.fillStyle = SPECTRO_RGB[peakByte];
-                sCtx.fillRect(x, spectroH - shift, Math.max(1, nextX - x), shift);
+                const bIdx = (peakByte * SPECTRO_BUCKETS) >> 8;
+                const xStart = x < 0 ? 0 : x;
+                const xW = Math.max(1, Math.min(width, nextX) - xStart);
+                let arr = sBucketX[bIdx];
+                const off = sBucketCounts[bIdx];
+                if (off + 2 > arr.length) {
+                  const grown = new Int32Array(arr.length * 2);
+                  grown.set(arr);
+                  sBucketX[bIdx] = grown;
+                  arr = grown;
+                }
+                arr[off] = xStart;
+                arr[off + 1] = xW;
+                sBucketCounts[bIdx] = off + 2;
               }
               x = nextX;
               peakByte = 0;
             }
           }
+
+          for (let b = 0; b < SPECTRO_BUCKETS; b++) {
+            const len = sBucketCounts[b];
+            if (len === 0) continue;
+            const arr = sBucketX[b];
+            sCtx.fillStyle = SPECTRO_BUCKET_RGB[b];
+            sCtx.beginPath();
+            for (let k = 0; k < len; k += 2) {
+              sCtx.rect(arr[k], this.spectroWriteRow, arr[k + 1], firstRowH);
+              if (secondRowH > 0) {
+                sCtx.rect(arr[k], 0, arr[k + 1], secondRowH);
+              }
+            }
+            sCtx.fill();
+          }
+
+          this.spectroWriteRow = (this.spectroWriteRow + shift) % spectroH;
         }
 
         // Blit only the visible bottom `height` rows (most recent `this.timeWindow` seconds)
         if (this.spectroCanvas.width >= width && this.spectroCanvas.height >= height) {
-          ctx.drawImage(this.spectroCanvas, 0, spectroH - height, width, height, 0, 0, width, height);
+          this._blitSpectroVisible(ctx, width, height, width, height);
         }
       }
     }
@@ -1237,13 +1333,36 @@ export class WaterfallVisualizer {
       }
     }
 
-    // Prune notes, beats & drum hits to the full retention buffer so dragging taller reveals recent history
-    this.notes = this.notes.filter((note) => {
-      const noteEnd = note.endTime ?? now;
-      return (now - noteEnd) <= retentionWindow;
-    });
-    this.beats = this.beats.filter((b) => (now - b.time) <= retentionWindow);
-    this.drumHits = this.drumHits.filter((h) => (now - h.time) <= retentionWindow);
+    // Prune notes, beats & drum hits in place (zero per-frame array allocations)
+    {
+      let wIdx = 0;
+      const notes = this.notes;
+      for (let i = 0; i < notes.length; i++) {
+        const note = notes[i];
+        if ((now - (note.endTime ?? now)) <= retentionWindow) {
+          notes[wIdx++] = note;
+        }
+      }
+      notes.length = wIdx;
+
+      wIdx = 0;
+      const beats = this.beats;
+      for (let i = 0; i < beats.length; i++) {
+        if ((now - beats[i].time) <= retentionWindow) {
+          beats[wIdx++] = beats[i];
+        }
+      }
+      beats.length = wIdx;
+
+      wIdx = 0;
+      const hits = this.drumHits;
+      for (let i = 0; i < hits.length; i++) {
+        if ((now - hits[i].time) <= retentionWindow) {
+          hits[wIdx++] = hits[i];
+        }
+      }
+      hits.length = wIdx;
+    }
 
     // Update continuous song-intensity envelope (driven by live FFT + optional audio energy)
     const intensityDt = this._lastIntensityTime === null ? 0.016 : Math.max(0.001, Math.min(0.1, now - this._lastIntensityTime));
@@ -1279,6 +1398,8 @@ export class WaterfallVisualizer {
 
       if (this.showNotes) {
         const activeNoteType = this.noteMode;
+        const gradBuckets = this._noteGradBuckets;
+        gradBuckets.fill(null);
 
         for (const note of this.notes) {
           if (note.type !== activeNoteType) continue;
@@ -1295,24 +1416,30 @@ export class WaterfallVisualizer {
           ensureOverlayReady('screen');
           hasOverlayContent = true;
 
-          if (noteHeight <= 10) {
-            oCtx.fillStyle = this._noteRgba(driveProfile.sampleAtY(0.5 * (yTop + yBottom)), note.confidence);
-          } else {
-            const stops = Math.max(2, Math.min(24, Math.ceil(noteHeight / 12)));
-            const grad = oCtx.createLinearGradient(0, yTop, 0, yBottom);
-            for (let s = 0; s <= stops; s++) {
-              const frac = s / stops;
-              const ySample = yTop + frac * noteHeight;
-              grad.addColorStop(frac, this._noteRgba(driveProfile.sampleAtY(ySample), note.confidence));
+          // Reuse one full-height acoustic-wave gradient per confidence bucket (0..11) per frame
+          const confBucket = Math.max(0, Math.min(11, Math.round((note.confidence ?? 0.75) * 11)));
+          let grad = gradBuckets[confBucket];
+          if (!grad) {
+            const bucketConf = confBucket / 11;
+            grad = oCtx.createLinearGradient(0, 0, 0, height);
+            const steps = Math.min(24, driveProfile.steps);
+            for (let s = 0; s <= steps; s++) {
+              const frac = s / steps;
+              grad.addColorStop(frac, this._noteRgba(driveProfile.sampleAtY(frac * height), bucketConf));
             }
-            oCtx.fillStyle = grad;
+            gradBuckets[confBucket] = grad;
           }
+          oCtx.fillStyle = grad;
           oCtx.fillRect(bounds.x, yTop, bounds.width, noteHeight);
         }
       }
 
       if (this.showF0) {
         const expectedF0Type = this.f0Mode;
+        const semitoneW = Math.max(6, SEMITONE_SPAN_NORM * width);
+        const halfSpreadConst = Math.max(8, semitoneW * 0.95);
+        const visMinTime = now - this.timeWindow - 0.05;
+        const invLogDenom = 1 / LOG_DENOM;
 
         for (const note of this.notes) {
           if (note.type !== expectedF0Type) continue;
@@ -1328,56 +1455,87 @@ export class WaterfallVisualizer {
           if (pruneCount > 0) points.splice(0, pruneCount);
           if (now - (note.endTime ?? now) > this.timeWindow) continue;
 
+          // Binary-search / advance to the first point near the top of the visible canvas
+          // so off-screen retained points (y < 0) aren't projected or drawn every frame.
+          let startIdx = 0;
+          if (points.length > 2 && points[1].time < visMinTime) {
+            let lo = 0;
+            let hi = points.length - 1;
+            while (lo + 1 < hi) {
+              const mid = (lo + hi) >> 1;
+              if (points[mid].time < visMinTime) lo = mid;
+              else hi = mid;
+            }
+            startIdx = lo;
+          }
+
           const samples = [];
           let confSum = 0;
-          for (let i = 0; i < points.length; i++) {
+          let visCount = 0;
+          // Anchor decimation to fixed time buckets relative to note.startTime so advancing
+          // startIdx as the note scrolls off-screen never phase-shifts kept samples or seams.
+          const minStepSec = 1.8 / Math.max(1, height / this.timeWindow);
+          let lastBucket = -1;
+          let lastKeptX = -1e9;
+          const lastPtIdx = points.length - 1;
+          for (let i = startIdx; i <= lastPtIdx; i++) {
             const pt = points[i];
+            if (pt._nx === undefined) {
+              pt._nx = pt.pitchHz > 0 ? Math.log10(pt.pitchHz / FREQ_MIN) * invLogDenom : 0;
+            }
             const y = this.timeToY(pt.time, now, height);
-            const x = freqToX(pt.pitchHz, width);
-            const fLeft = pt.pitchHz * SEMITONE_DOWN;
-            const fRight = pt.pitchHz * SEMITONE_UP;
-            const semitoneW = Math.max(6, freqToX(fRight, width) - freqToX(fLeft, width));
+            const x = pt._nx * width;
+            const bucket = Math.floor((pt.time - note.startTime) / minStepSec);
+            if (i > startIdx && i < lastPtIdx && bucket === lastBucket && Math.abs(x - lastKeptX) < 0.75) {
+              continue;
+            }
+            lastBucket = bucket;
+            lastKeptX = x;
             const conf = pt.confidence ?? note.confidence ?? 0.8;
             confSum += conf;
+            visCount++;
             samples.push({
               x,
               y,
-              halfSpread: Math.max(8, semitoneW * 0.95),
+              halfSpread: halfSpreadConst,
               conf,
             });
           }
 
+          if (samples.length === 0) continue;
           if (note.endTime === null) {
             const last = samples[samples.length - 1];
-            samples.push({ x: last.x, y: height, halfSpread: last.halfSpread, conf: last.conf });
+            samples.push({ x: last.x, y: height, halfSpread: halfSpreadConst, conf: last.conf });
           } else if (samples.length === 1) {
             const first = samples[0];
             const endY = this.timeToY(note.endTime, now, height);
             samples.push({
               x: first.x,
               y: Math.max(endY, first.y + 3),
-              halfSpread: first.halfSpread,
+              halfSpread: halfSpreadConst,
               conf: first.conf,
             });
           }
 
-          const meanConf = points.length > 0 ? confSum / points.length : (note.confidence ?? 0.8);
+          const meanConf = visCount > 0 ? confSum / visCount : (note.confidence ?? 0.8);
           f0Contours.push({
             samples,
             conf: meanConf,
             isActive: note.endTime === null,
           });
 
-          for (let i = 1; i < samples.length; i++) {
+          const lastSampleIdx = samples.length - 1;
+          for (let i = 1; i <= lastSampleIdx; i++) {
             const s0 = samples[i - 1];
             const s1 = samples[i];
             const dy = s1.y - s0.y;
-            if (dy <= 0.1) continue;
+            const dx = Math.abs(s1.x - s0.x);
+            if (dy <= 0.1 || s1.y < 0 || s0.y > height) continue;
+
             // Use source-over so the magenta Gaussian distribution wins cleanly over green Notes
             ensureOverlayReady('source-over');
             hasOverlayContent = true;
 
-            const dx = Math.abs(s1.x - s0.x);
             const steps = (dx > 2.5 || dy > 10)
               ? Math.min(20, Math.ceil(Math.max(dx / 2.5, dy / 10)))
               : 1;
@@ -1390,7 +1548,6 @@ export class WaterfallVisualizer {
             for (let s = 0; s < steps; s++) {
               const frac = (s + 0.5) / steps;
               const xc = s0.x + (s1.x - s0.x) * frac;
-              const hs = s0.halfSpread + (s1.halfSpread - s0.halfSpread) * frac;
               const y0 = s0.y + s * stepH;
               const localDrive = driveProfile.sampleAtY(y0 + 0.5 * stepH);
               const segImpact = localDrive.impact * (0.28 + 0.72 * detStrength);
@@ -1399,7 +1556,7 @@ export class WaterfallVisualizer {
                 Math.min(1, localDrive.continuousDrive * (0.60 + 0.40 * detStrength) + segImpact * 0.78)
               );
               oCtx.globalAlpha = Math.min(1.0, baseAlpha + segDrive * (1.0 - baseAlpha));
-              this._drawPitchPulse(oCtx, xc, y0, hs * 2, Math.max(1, stepH + 0.5), width, segDrive);
+              this._drawPitchPulse(oCtx, xc, y0, halfSpreadConst * 2, Math.max(1, stepH + 0.5), width, segDrive);
             }
           }
         }
@@ -1416,23 +1573,29 @@ export class WaterfallVisualizer {
         ctx.drawImage(this.overlayCanvas, 0, 0);
         ctx.restore();
 
-        // 2b. Spectral-masked HDR core boost + optical bloom/bleed (propagates upward with the sound wave)
+        // 2b. Spectral-masked HDR core boost + smooth offscreen Gaussian bloom (no coarse-mip shimmer)
         const sw = Math.min(width, this.spectroCanvas.width);
         const sh = Math.min(height, this.spectroCanvas.height);
-        if (this.bloomCtx && this.bloomWideCtx && sw > 0 && sh > 0) {
+        if (this.bloomCtx && this.bloomScratchCtx && this.bloomWideCtx && sw > 0 && sh > 0) {
           const bw = Math.max(1, Math.ceil(width / 2));
           const bh = Math.max(1, Math.ceil(height / 2));
           if (this.bloomCanvas.width !== bw || this.bloomCanvas.height !== bh) {
             this.bloomCanvas.width = bw;
             this.bloomCanvas.height = bh;
           }
+          if (this.bloomScratchCanvas.width !== bw || this.bloomScratchCanvas.height !== bh) {
+            this.bloomScratchCanvas.width = bw;
+            this.bloomScratchCanvas.height = bh;
+          }
           const bCtx = this.bloomCtx;
+          const bsCtx = this.bloomScratchCtx;
+          // Copy visible spectrogram once into scratch, then crush dark floor & lift spectral ridges
+          bsCtx.clearRect(0, 0, bw, bh);
+          this._blitSpectroVisible(bsCtx, sw, sh, bw, bh);
           bCtx.save();
           bCtx.clearRect(0, 0, bw, bh);
-          // Crush empty dark spectrogram floor (rgb(15,18,30)) to 0 while lifting real spectral ridges
-          const spectroSy = Math.max(0, this.spectroCanvas.height - sh);
           bCtx.filter = 'contrast(1.48) brightness(1.95)';
-          bCtx.drawImage(this.spectroCanvas, 0, spectroSy, sw, sh, 0, 0, bw, bh);
+          bCtx.drawImage(this.bloomScratchCanvas, 0, 0);
           bCtx.filter = 'none';
           // Mask strictly to detected Notes & Fundamental Frequency shapes
           bCtx.globalCompositeOperation = 'destination-in';
@@ -1455,20 +1618,28 @@ export class WaterfallVisualizer {
           bCtx.fillRect(0, 0, bw, bh);
           bCtx.restore();
 
+          // Tight inner optical glare on 1/2-res offscreen buffer (blur(2px) @ 1/2 res == blur(4px) @ 1x)
+          // Avoids full-DPR ctx.filter on main canvas AND pre-filters before 1/4-res downsample.
+          bsCtx.save();
+          bsCtx.clearRect(0, 0, bw, bh);
+          bsCtx.filter = 'blur(2px)';
+          bsCtx.drawImage(this.bloomCanvas, 0, 0);
+          bsCtx.filter = 'none';
+          bsCtx.restore();
+
           ctx.save();
           ctx.globalCompositeOperation = 'lighter';
+          ctx.imageSmoothingEnabled = true;
 
           // Crisp HDR core push: drives highlighted spectral ridges to white where the wavefront passes
           ctx.globalAlpha = 1.0;
           ctx.drawImage(this.bloomCanvas, 0, 0, width, height);
 
-          // Tight inner optical glare (sensor charge bleed right around the moving wavefront)
+          // Tight inner optical glare (smooth Gaussian from 1/2-res buffer)
           ctx.globalAlpha = 0.90;
-          ctx.filter = 'blur(4px)';
-          ctx.drawImage(this.bloomCanvas, 0, 0, width, height);
-          ctx.filter = 'none';
+          ctx.drawImage(this.bloomScratchCanvas, 0, 0, width, height);
 
-          // Wide atmospheric optical halo (quarter-res blur -> ~24px soft glare bleed on beat wavefront)
+          // Wide atmospheric optical halo (quarter-res Gaussian reading pre-blurred 1/2-res buffer -> zero shimmer)
           if (peakBloom > 0.04) {
             const qw = Math.max(1, Math.ceil(width / 4));
             const qh = Math.max(1, Math.ceil(height / 4));
@@ -1480,7 +1651,7 @@ export class WaterfallVisualizer {
             wCtx.save();
             wCtx.clearRect(0, 0, qw, qh);
             wCtx.filter = 'blur(5px)';
-            wCtx.drawImage(this.bloomCanvas, 0, 0, qw, qh);
+            wCtx.drawImage(this.bloomScratchCanvas, 0, 0, qw, qh);
             wCtx.filter = 'none';
             wCtx.restore();
 
@@ -1493,7 +1664,7 @@ export class WaterfallVisualizer {
       }
     }
 
-    // 3. LAYER 2: FFT Spectrum Bars (1/3 height, amplitude-proportional transparency)
+    // 3. LAYER 2: FFT Spectrum Bars (1/3 height, batched into <=16 fills over one horizontal colormap gradient)
     if (this.showFft && this.analyserNode && this.dataArray && binNextXLut) {
       const minIndex = this._binMinIndex;
       const maxIndex = this._binMaxIndex;
@@ -1502,9 +1673,18 @@ export class WaterfallVisualizer {
       this.energy *= 0.9;
 
       const maxBarHeight = Math.min(120, height / 3);
-      const invW = 1 / Math.max(1, width);
+      const energyScale = this.energy / 20;
+      const bucketCoords = this._fftBucketCoords;
+      const bucketCounts = this._fftBucketCounts;
+      const bucketAlphaSum = this._fftBucketAlphaSum;
+      const bucketItems = this._fftBucketItems;
+      bucketCounts.fill(0);
+      bucketAlphaSum.fill(0);
+      bucketItems.fill(0);
+
       let x = 0;
       let peakByte = 0;
+      let anyFftBars = false;
 
       for (let i = minIndex; i < maxIndex; ++i) {
         const byteVal = this.dataArray[i];
@@ -1512,26 +1692,57 @@ export class WaterfallVisualizer {
         const nextX = binNextXLut[i - minIndex];
         if (nextX > x || i === maxIndex - 1) {
           if (peakByte > 0) {
+            anyFftBars = true;
             const barW = Math.max(1, nextX - x);
             const rawAmp = peakByte / 255;
             const barHeight = rawAmp * maxBarHeight;
-            const intensity = Math.max(0, Math.min(1, rawAmp * (this.energy / 20)));
-
-            const tx = (x + barW * 0.5) * invW;
-            const [baseR, baseG, baseB] = sampleDullSharkCycleLut(tx * 0.44 - this.colorScrollPhase);
-            // Scale smoothly from subdued deep gradient tint at low intensity to vivid DullShark glow at high intensity
+            const intensity = Math.min(1, rawAmp * energyScale);
             const gain = Math.sqrt(0.08 + 0.76 * intensity);
-            const r = Math.min(255, Math.round(baseR * gain));
-            const g = Math.min(255, Math.round(baseG * gain));
-            const b = Math.min(255, Math.round(baseB * gain));
-
-            const alpha = Math.min(1.0, Math.pow(rawAmp, 0.55) * 0.95).toFixed(3);
-            ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha})`;
-            ctx.fillRect(x, height - barHeight, barW, barHeight);
+            const effAlpha = FFT_ALPHA_LUT[peakByte] * gain;
+            const bIdx = Math.max(0, Math.min(FFT_BAR_BUCKETS - 1, Math.floor(effAlpha * FFT_BAR_BUCKETS)));
+            let coords = bucketCoords[bIdx];
+            const off = bucketCounts[bIdx];
+            if (off + 3 > coords.length) {
+              const grown = new Float32Array(coords.length * 2);
+              grown.set(coords);
+              bucketCoords[bIdx] = grown;
+              coords = grown;
+            }
+            coords[off] = x;
+            coords[off + 1] = barW;
+            coords[off + 2] = barHeight;
+            bucketCounts[bIdx] = off + 3;
+            bucketAlphaSum[bIdx] += effAlpha;
+            bucketItems[bIdx]++;
           }
           x = nextX;
           peakByte = 0;
         }
+      }
+
+      if (anyFftBars) {
+        const fftGrad = ctx.createLinearGradient(0, 0, width, 0);
+        const gradStops = 24;
+        for (let s = 0; s <= gradStops; s++) {
+          const tx = s / gradStops;
+          const [r, g, b] = sampleDullSharkCycleLut(tx * 0.44 - this.colorScrollPhase);
+          fftGrad.addColorStop(tx, `rgb(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)})`);
+        }
+        ctx.save();
+        ctx.fillStyle = fftGrad;
+        for (let b = 0; b < FFT_BAR_BUCKETS; b++) {
+          const len = bucketCounts[b];
+          if (len === 0) continue;
+          const coords = bucketCoords[b];
+          ctx.globalAlpha = Math.min(1.0, bucketAlphaSum[b] / bucketItems[b]);
+          ctx.beginPath();
+          for (let i = 0; i < len; i += 3) {
+            const bh = coords[i + 2];
+            ctx.rect(coords[i], height - bh, coords[i + 1], bh);
+          }
+          ctx.fill();
+        }
+        ctx.restore();
       }
     }
 

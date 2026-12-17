@@ -384,7 +384,9 @@ header {
   max-width: 100%;
   height: auto;
   background: transparent;
-  pointer-events: none;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
 }
 
 p.subtitle {
@@ -510,8 +512,7 @@ body.is-disconnected .connection-grid {
 
 /* Full-tile standalone buttons (no wrapper tile nesting) */
 #connect-btn,
-#toggle-audio-btn,
-#toggle-lights-btn {
+#toggle-audio-btn {
   width: 100%;
   height: 100%;
   min-height: 54px;
@@ -626,29 +627,24 @@ body.is-disconnected .connection-grid {
   transform: translateY(0);
 }
 
-#toggle-lights-btn {
+#lights-tile {
   grid-column: 4;
   grid-row: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 10px 9px 9px;
-  font-size: 0.84rem;
-  font-weight: 700;
-  line-height: 1.2;
 }
 
-.lights-tile-header {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 2px;
+#audio-card.is-lights-expanded > :not(#lights-tile) {
+  display: none;
+}
+
+#audio-card.is-lights-expanded #lights-tile {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  min-height: var(--lights-expanded-h, 236px);
 }
 
 .lights-lane-well {
   position: relative;
+  z-index: 2;
   flex: 1;
   min-height: 71px;
   width: 100%;
@@ -656,13 +652,61 @@ body.is-disconnected .connection-grid {
   overflow: hidden;
   background: rgba(10, 12, 22, 0.88);
   border: none;
-  pointer-events: none;
+  padding: 0;
+  display: block;
+}
+
+.lights-lane-btn {
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  transition: box-shadow 0.18s ease;
+}
+
+.lights-lane-btn:focus-visible,
+.lights-lane-btn.ds-hover {
+  outline: 2px solid rgba(56, 189, 248, 0.85);
+  outline-offset: 2px;
 }
 
 #lights-lane-canvas {
   display: block;
   width: 100%;
   height: 100%;
+  pointer-events: none;
+}
+
+.lights-expand-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: block;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.22s ease;
+}
+
+.lights-expand-overlay-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.lights-corner-tri {
+  transform: translate(var(--tri-dx, 0px), var(--tri-dy, 0px));
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root:not(.ds-gamepad-active) .lights-lane-btn:hover .lights-expand-overlay,
+.lights-lane-btn:focus-visible .lights-expand-overlay,
+.lights-lane-btn.ds-hover .lights-expand-overlay {
+  opacity: 1;
+}
+
+:root:not(.ds-gamepad-active) .lights-lane-btn:hover .lights-corner-tri,
+.lights-lane-btn:focus-visible .lights-corner-tri,
+.lights-lane-btn.ds-hover .lights-corner-tri {
+  transform: translate(0px, 0px);
 }
 
 /* Carved-pill button tiles: the toggle button fills 100% of the tile while a dark
@@ -819,7 +863,7 @@ body.is-disconnected .connection-grid {
   --tile-border: rgba(236, 72, 153, 0.68);
 }
 
-.audio-toggle-btn.audio-tile--lights {
+.audio-tile--lights .audio-toggle-btn {
   --tile-color: #fbbf24;
   --tile-glow: rgba(251, 191, 36, 0.55);
   --tile-border: rgba(251, 191, 36, 0.68);
@@ -1088,7 +1132,7 @@ body.is-disconnected .connection-grid {
   }
   #connect-btn,
   #toggle-audio-btn,
-  #toggle-lights-btn,
+  #lights-tile,
   .tile--battery,
   .tile--motion,
   .tile--span-2,
@@ -1366,6 +1410,57 @@ select, input[type="number"] {
   --spec-border: rgba(236, 50, 217, 0.6);
 }
 
+.spectrum-tile--speech {
+  --spec-color: #38bdf8;
+  --spec-glow: rgba(56, 189, 248, 0.55);
+  --spec-border: rgba(56, 189, 248, 0.62);
+}
+
+.spectrum-tile--vocals {
+  --spec-color: #f472b6;
+  --spec-glow: rgba(244, 114, 182, 0.55);
+  --spec-border: rgba(244, 114, 182, 0.62);
+}
+
+.spectrum-tile--chords {
+  --spec-color: #a78bfa;
+  --spec-glow: rgba(167, 139, 250, 0.55);
+  --spec-border: rgba(167, 139, 250, 0.62);
+}
+
+.spectrum-tile--events {
+  --spec-color: #34d399;
+  --spec-glow: rgba(52, 211, 153, 0.55);
+  --spec-border: rgba(52, 211, 153, 0.62);
+}
+
+.mir-tile {
+  gap: 6px;
+  padding: 36px 9px 9px;
+}
+
+.mir-viz-well {
+  position: relative;
+  z-index: 2;
+  display: block;
+  width: 100%;
+  height: 44px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: rgba(10, 12, 22, 0.88);
+  pointer-events: none;
+}
+
+.mir-viz-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.mir-tile:has(input:not(:checked)) .mir-viz-well {
+  opacity: 0.4;
+}
+
 .spectrum-tile {
   padding: 40px 9px 9px;
 }
@@ -1533,13 +1628,16 @@ select, input[type="number"] {
 .spectrum-tile-badge {
   margin-left: auto;
   font-family: var(--font-mono);
-  font-size: 0.74rem;
+  font-size: 0.72rem;
   font-weight: 700;
   line-height: 1.2;
-  color: #fdba74;
+  color: color-mix(in srgb, var(--spec-color, #fdba74) 72%, #ffffff);
   text-shadow: 0 0 10px var(--spec-glow);
   white-space: nowrap;
-  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 56%;
+  flex-shrink: 1;
   transition: color 0.15s ease, opacity 0.15s ease;
 }
 

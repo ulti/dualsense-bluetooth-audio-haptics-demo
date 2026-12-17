@@ -289,7 +289,11 @@ export class DualSenseClient extends EventTarget {
     this.hidDevice = null;
     this._isConnecting = false;
     this._isDisconnecting = false;
+    this._manuallyDisconnected = false;
     this._hasEmittedConnect = false;
+    this._reconnectTimer = null;
+    this._reconnectAttempt = 0;
+    this._pendingAutoReconnect = false;
     this._hidRequestSeq = 0;
     this._pendingHidReady = null;
     this._pendingHidDisconnected = null;
@@ -318,7 +322,17 @@ export class DualSenseClient extends EventTarget {
       lights: { rgb: [0, 0, 0], playerLights: [0, 0, 0, 0, 0], muteLight: 0 },
     };
 
-    this._onHidConnect = () => this.autoConnect();
+    this._onHidConnect = (e) => {
+      this._manuallyDisconnected = false;
+      this._reconnectAttempt = 0;
+      this._clearReconnectTimer();
+      const target = e?.device && isDualSenseBluetooth(e.device) ? e.device : null;
+      if (this._isConnecting) {
+        this._pendingAutoReconnect = true;
+        return;
+      }
+      this.autoConnect(target, { retryOnFail: true });
+    };
     this._onHidDisconnect = (e) => {
       if (e.device === this.hidDevice) {
         this._emitLog('Device physically disconnected.');
@@ -326,12 +340,38 @@ export class DualSenseClient extends EventTarget {
           this.worker.postMessage({ action: 'disconnect-hid', requestId: ++this._hidRequestSeq });
         }
         this.hidDevice = null;
+        if (this._pendingHidReady) {
+          const { resolve } = this._pendingHidReady;
+          this._pendingHidReady = null;
+          resolve(false);
+        }
         if (this._hasEmittedConnect) {
           this._hasEmittedConnect = false;
           this.dispatchEvent(new CustomEvent('disconnect', { detail: { manual: false } }));
         }
       }
     };
+  }
+
+  _clearReconnectTimer() {
+    if (this._reconnectTimer !== null) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+  }
+
+  _scheduleReconnectRetry() {
+    if (this.isConnected || this._manuallyDisconnected) return;
+    const delays = [250, 500, 1000, 2000, 3500];
+    if (this._reconnectAttempt >= delays.length) return;
+    const delayMs = delays[this._reconnectAttempt++];
+    this._clearReconnectTimer();
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      if (!this.isConnected && !this._manuallyDisconnected) {
+        this.autoConnect(null, { retryOnFail: true });
+      }
+    }, delayMs);
   }
 
   /**
@@ -485,19 +525,34 @@ export class DualSenseClient extends EventTarget {
    * Enforces a single permitted controller by forgetting any extra entries.
    * @returns {Promise<void>}
    */
-  async autoConnect() {
-    if (this.isConnected) return;
+  async autoConnect(preferredDevice = null, { retryOnFail = false } = {}) {
+    if (this.isConnected || this._manuallyDisconnected) return;
+    if (this._isConnecting) {
+      if (retryOnFail) this._pendingAutoReconnect = true;
+      return;
+    }
     if (this.hidDevice && !this.hidDevice.opened) {
       this.hidDevice = null;
     }
     let devices = await navigator.hid.getDevices();
     devices = devices.filter(isDualSenseBluetooth);
-    if (devices.length === 0) return;
-
-    for (let i = 1; i < devices.length; i++) {
-      try { await devices[i].forget(); } catch (e) {}
+    const chosen = (preferredDevice && isDualSenseBluetooth(preferredDevice))
+      ? preferredDevice
+      : (devices.length > 0 ? devices[0] : null);
+    if (!chosen) {
+      if (retryOnFail) this._scheduleReconnectRetry();
+      return;
     }
-    await this._onConnect(devices[0]);
+
+    for (const d of devices) {
+      if (d !== chosen) {
+        try { await d.forget(); } catch (e) {}
+      }
+    }
+    await this._onConnect(chosen);
+    if (!this.isConnected && retryOnFail) {
+      this._scheduleReconnectRetry();
+    }
   }
 
   /**
@@ -525,6 +580,9 @@ export class DualSenseClient extends EventTarget {
       }
 
       const selected = filteredDevices[0];
+      this._manuallyDisconnected = false;
+      this._reconnectAttempt = 0;
+      this._clearReconnectTimer();
       const existing = await navigator.hid.getDevices();
       for (const d of existing) {
         if (d !== selected) {
@@ -551,6 +609,8 @@ export class DualSenseClient extends EventTarget {
   async disconnect() {
     if (!this.hidDevice || this._isDisconnecting) return;
     this._isDisconnecting = true;
+    this._manuallyDisconnected = true;
+    this._clearReconnectTimer();
     const device = this.hidDevice;
     const shouldEmitDisconnect = this._hasEmittedConnect;
     this.hidDevice = null;
@@ -597,7 +657,21 @@ export class DualSenseClient extends EventTarget {
       if (this.worker) {
         const requestId = ++this._hidRequestSeq;
         const ok = await new Promise((resolve) => {
-          this._pendingHidReady = { id: requestId, resolve };
+          let settled = false;
+          const finish = (val) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeoutId);
+            if (this._pendingHidReady && this._pendingHidReady.id === requestId) {
+              this._pendingHidReady = null;
+            }
+            resolve(val);
+          };
+          const timeoutId = setTimeout(() => {
+            this._emitLog('Worker HID handshake timed out; retrying reconnect.');
+            finish(false);
+          }, 5000);
+          this._pendingHidReady = { id: requestId, resolve: finish };
           this.worker.postMessage({ action: 'init-hid', requestId, controls: this.controls });
         });
         if (!ok) {
@@ -625,6 +699,8 @@ export class DualSenseClient extends EventTarget {
       }
 
       this._emitLog('Initial handshake completed successfully!');
+      this._reconnectAttempt = 0;
+      this._clearReconnectTimer();
       this._hasEmittedConnect = true;
       this.dispatchEvent(new CustomEvent('connect', {
         detail: { device, productName: device.productName, vidpid },
@@ -639,6 +715,12 @@ export class DualSenseClient extends EventTarget {
       }
     } finally {
       this._isConnecting = false;
+      if (this._pendingAutoReconnect && !this.isConnected && !this._manuallyDisconnected) {
+        this._pendingAutoReconnect = false;
+        this._scheduleReconnectRetry();
+      } else {
+        this._pendingAutoReconnect = false;
+      }
     }
   }
 

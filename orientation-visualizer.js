@@ -9,6 +9,8 @@
  * World Frame matches the controller frame at identity orientation.
  */
 
+import { DEFAULT_COLORMAP_STOPS } from './colormaps.js';
+
 const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
 
@@ -2107,6 +2109,10 @@ export class DualSenseOrientationVisualizer {
     this._lastFrameTime = null;
 
     this._colorScrollPhase = 0;
+    this._cycleColors = new Float32Array(24);
+    this._cycleStops = new Float32Array(8);
+    this._cycleDirty = true;
+    this._writeColormapArrays(DEFAULT_COLORMAP_STOPS);
     this._waveParticles = Array.from({ length: WAVE_PARTICLE_MAX }, () => ({
       active: false,
       px: 0, py: 0, pz: 0,
@@ -2144,6 +2150,8 @@ export class DualSenseOrientationVisualizer {
       uniform mat4 uProjView;
       uniform mat4 uModel;
       uniform float uColorPhase;
+      uniform vec3 uCycleColors[8];
+      uniform float uCycleStops[8];
       varying vec3 vNormal;
       varying vec3 vColor;
       varying float vUnlit;
@@ -2153,22 +2161,21 @@ export class DualSenseOrientationVisualizer {
       vec3 sampleDullSharkCycle(float phase) {
         float t = fract(phase);
         vec3 c;
-        if (t < 0.14) {
-          c = mix(vec3(0.0, 215.0, 255.0), vec3(0.0, 96.0, 255.0), t / 0.14);
-        } else if (t < 0.28) {
-          c = mix(vec3(0.0, 96.0, 255.0), vec3(160.0, 0.0, 255.0), (t - 0.14) / 0.14);
-        } else if (t < 0.44) {
-          c = mix(vec3(160.0, 0.0, 255.0), vec3(255.0, 0.0, 132.0), (t - 0.28) / 0.16);
-        } else if (t < 0.60) {
-          c = mix(vec3(255.0, 0.0, 132.0), vec3(232.0, 0.0, 44.0), (t - 0.44) / 0.16);
-        } else if (t < 0.74) {
-          c = mix(vec3(232.0, 0.0, 44.0), vec3(32.0, 18.0, 128.0), (t - 0.60) / 0.14);
-        } else if (t < 0.87) {
-          c = mix(vec3(32.0, 18.0, 128.0), vec3(0.0, 224.0, 188.0), (t - 0.74) / 0.13);
+        if (t < uCycleStops[1]) {
+          c = mix(uCycleColors[0], uCycleColors[1], (t - uCycleStops[0]) / max(1e-5, uCycleStops[1] - uCycleStops[0]));
+        } else if (t < uCycleStops[2]) {
+          c = mix(uCycleColors[1], uCycleColors[2], (t - uCycleStops[1]) / max(1e-5, uCycleStops[2] - uCycleStops[1]));
+        } else if (t < uCycleStops[3]) {
+          c = mix(uCycleColors[2], uCycleColors[3], (t - uCycleStops[2]) / max(1e-5, uCycleStops[3] - uCycleStops[2]));
+        } else if (t < uCycleStops[4]) {
+          c = mix(uCycleColors[3], uCycleColors[4], (t - uCycleStops[3]) / max(1e-5, uCycleStops[4] - uCycleStops[3]));
+        } else if (t < uCycleStops[5]) {
+          c = mix(uCycleColors[4], uCycleColors[5], (t - uCycleStops[4]) / max(1e-5, uCycleStops[5] - uCycleStops[4]));
+        } else if (t < uCycleStops[6]) {
+          c = mix(uCycleColors[5], uCycleColors[6], (t - uCycleStops[5]) / max(1e-5, uCycleStops[6] - uCycleStops[5]));
         } else {
-          c = mix(vec3(0.0, 224.0, 188.0), vec3(0.0, 215.0, 255.0), (t - 0.87) / 0.13);
+          c = mix(uCycleColors[6], uCycleColors[7], (t - uCycleStops[6]) / max(1e-5, uCycleStops[7] - uCycleStops[6]));
         }
-        c /= 255.0;
         float maxCh = max(max(c.r, c.g), max(c.b, 0.004));
         float floorBoost = maxCh < 0.64706 ? 0.64706 / maxCh : 1.0;
         return clamp(c * floorBoost, 0.0, 1.0);
@@ -2252,6 +2259,8 @@ export class DualSenseOrientationVisualizer {
       uProjView: gl.getUniformLocation(prog, 'uProjView'),
       uModel: gl.getUniformLocation(prog, 'uModel'),
       uColorPhase: gl.getUniformLocation(prog, 'uColorPhase'),
+      uCycleColors: gl.getUniformLocation(prog, 'uCycleColors'),
+      uCycleStops: gl.getUniformLocation(prog, 'uCycleStops'),
       uLightDir: gl.getUniformLocation(prog, 'uLightDir'),
       uHighlight: gl.getUniformLocation(prog, 'uHighlight'),
       uColorOverride: gl.getUniformLocation(prog, 'uColorOverride'),
@@ -2332,6 +2341,22 @@ export class DualSenseOrientationVisualizer {
     gl.vertexAttribPointer(this.loc.aUnlit, 1, gl.FLOAT, false, stride, 9 * 4);
     gl.vertexAttribPointer(this.loc.aBary, 3, gl.FLOAT, false, stride, 10 * 4);
     gl.vertexAttribPointer(this.loc.aCycle, 3, gl.FLOAT, false, stride, 13 * 4);
+  }
+
+  _writeColormapArrays(stops) {
+    const src = Array.isArray(stops) && stops.length >= 8 ? stops : DEFAULT_COLORMAP_STOPS;
+    for (let i = 0; i < 8; i++) {
+      const [pos, rgb] = src[i];
+      this._cycleStops[i] = pos;
+      this._cycleColors[i * 3 + 0] = (rgb[0] || 0) / 255;
+      this._cycleColors[i * 3 + 1] = (rgb[1] || 0) / 255;
+      this._cycleColors[i * 3 + 2] = (rgb[2] || 0) / 255;
+    }
+    this._cycleDirty = true;
+  }
+
+  setColormap(stops) {
+    this._writeColormapArrays(stops);
   }
 
   setColorScrollPhase(phase) {
@@ -2568,6 +2593,11 @@ export class DualSenseOrientationVisualizer {
 
     gl.uniformMatrix4fv(this.loc.uProjView, false, projView);
     gl.uniform1f(this.loc.uColorPhase, this._colorScrollPhase);
+    if (this._cycleDirty) {
+      gl.uniform3fv(this.loc.uCycleColors, this._cycleColors);
+      gl.uniform1fv(this.loc.uCycleStops, this._cycleStops);
+      this._cycleDirty = false;
+    }
     gl.uniform3f(this.loc.uLightDir, 0.35, 0.55, 0.76);
 
     const dtSec = this._lastFrameTime !== null
@@ -2642,12 +2672,16 @@ export class DualSenseOrientationVisualizer {
 
     // LEDs: Touchpad RGB Lightbar, 5 Player Indicator LEDs, Mute LED
     const [lr, lg, lb] = lights.rgb;
-    const ledLit = lr > 2 || lg > 2 || lb > 2;
+    const maxCh = Math.max(lr, lg, lb);
     let lightbarOverride = LIGHTBAR_OFF_COLOR;
-    if (ledLit) {
-      this._lightbarScratch[0] = lr / 255;
-      this._lightbarScratch[1] = lg / 255;
-      this._lightbarScratch[2] = lb / 255;
+    if (maxCh > 0) {
+      const normMax = maxCh / 255;
+      const perceptual = Math.pow(normMax, 0.65);
+      const scale = perceptual / normMax;
+      const offWeight = Math.max(0, 1 - perceptual * 1.4);
+      this._lightbarScratch[0] = Math.min(1, LIGHTBAR_OFF_COLOR[0] * offWeight + (lr / 255) * scale);
+      this._lightbarScratch[1] = Math.min(1, LIGHTBAR_OFF_COLOR[1] * offWeight + (lg / 255) * scale);
+      this._lightbarScratch[2] = Math.min(1, LIGHTBAR_OFF_COLOR[2] * offWeight + (lb / 255) * scale);
       this._lightbarScratch[3] = 1.0;
       lightbarOverride = this._lightbarScratch;
     }

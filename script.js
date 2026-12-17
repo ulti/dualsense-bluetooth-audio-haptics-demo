@@ -14,6 +14,11 @@ import {
   downloadAndCacheModel,
   formatBytes,
 } from './model-cache.js';
+import {
+  DEFAULT_COLORMAP_STOPS,
+  sampleColormapStops,
+  buildLogoColormapCatalog,
+} from './colormaps.js';
 
 // --- Pitch Tap AudioWorklet Processor ---
 const pitchTapWorkletCode = `
@@ -47,6 +52,47 @@ const pitchTapWorkletCode = `
     }
   }
   registerProcessor('pitch-tap-processor', PitchTapProcessor);
+`;
+
+// --- Full-Band Stereo MIR Tap AudioWorklet Processor ---
+const mirTapWorkletCode = `
+  class MirTapProcessor extends AudioWorkletProcessor {
+    constructor() {
+      super();
+      this.left = new Float32Array(512);
+      this.right = new Float32Array(512);
+      this.pos = 0;
+      this.active = true;
+      this.port.onmessage = (e) => {
+        if (e.data && e.data.action === 'stop') {
+          this.active = false;
+        }
+      };
+    }
+    process(inputs) {
+      if (!this.active) return false;
+      const input = inputs[0];
+      if (input && input[0]) {
+        const ch0 = input[0];
+        const ch1 = input[1] || ch0;
+        for (let i = 0; i < ch0.length; i++) {
+          this.left[this.pos] = ch0[i];
+          this.right[this.pos] = ch1[i];
+          this.pos++;
+          if (this.pos >= 512) {
+            const outL = this.left;
+            const outR = this.right;
+            this.left = new Float32Array(512);
+            this.right = new Float32Array(512);
+            this.pos = 0;
+            this.port.postMessage({ left: outL, right: outR }, [outL.buffer, outR.buffer]);
+          }
+        }
+      }
+      return true;
+    }
+  }
+  registerProcessor('mir-tap-processor', MirTapProcessor);
 `;
 
 const SAMPLE_RATE = 48000;
@@ -464,6 +510,8 @@ const audioTargetHeadsetBtn = document.getElementById("audio-target-headset-btn"
 const toggleSoundBtn = document.getElementById("toggle-sound-btn");
 const toggleHapticBtn = document.getElementById("toggle-haptic-btn");
 const toggleLightsBtn = document.getElementById("toggle-lights-btn");
+const lightsLaneExpandBtn = document.getElementById("lights-lane-expand-btn");
+const lightsExpandOverlaySvg = document.getElementById("lights-expand-overlay-svg");
 const lightsLaneCanvas = document.getElementById("lights-lane-canvas");
 const hapticAmpSlider = document.getElementById("haptic-amp-slider");
 const hapticAmpSliderCanvas = document.getElementById("haptic-amp-slider-canvas");
@@ -523,6 +571,27 @@ const toggleNotesCb = document.getElementById("toggle-notes-cb");
 const noteModeSelect = document.getElementById("note-mode-select");
 const toggleF0Cb = document.getElementById("toggle-f0-cb");
 const f0ModeSelect = document.getElementById("f0-mode-select");
+
+// --- MIR Analysis Panel Controls (Rows 3 & 4) ---
+const toggleSpeechCb = document.getElementById("toggle-speech-cb");
+const speechBadgeVal = document.getElementById("speech-badge-val");
+const speechModeSelect = document.getElementById("speech-mode-select");
+const mirSpeechCanvas = document.getElementById("mir-speech-canvas");
+
+const toggleVocalsCb = document.getElementById("toggle-vocals-cb");
+const vocalsBadgeVal = document.getElementById("vocals-badge-val");
+const vocalsModeSelect = document.getElementById("vocals-mode-select");
+const mirVocalsCanvas = document.getElementById("mir-vocals-canvas");
+
+const toggleChordsCb = document.getElementById("toggle-chords-cb");
+const chordsBadgeVal = document.getElementById("chords-badge-val");
+const chordsModeSelect = document.getElementById("chords-mode-select");
+const mirChordsCanvas = document.getElementById("mir-chords-canvas");
+
+const toggleEventsCb = document.getElementById("toggle-events-cb");
+const eventsBadgeVal = document.getElementById("events-badge-val");
+const eventsModeSelect = document.getElementById("events-mode-select");
+const mirEventsCanvas = document.getElementById("mir-events-canvas");
 
 // Optional F0 model download confirmation dialog elements
 const modelDownloadDialog = document.getElementById("model-download-dialog");
@@ -779,9 +848,511 @@ let jitMpeWorker = null;
 let jitMpeWorkerPending = 0;
 let beatWorker = null;
 let beatWorkerPending = 0;
+let mirWorker = null;
+let mirWorkerPending = 0;
 const MAX_PITCH_WORKER_PENDING = 8;
+const MAX_MIR_WORKER_PENDING = 8;
 let waterfallVisualizer = null;
 let visualizerLoopId = null;
+
+// --- MIR Analysis Live State & Mini-Visualizers ---
+const MIR_PITCH_CLASSES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
+const MIR_EVENTS_SLOT_COUNT = 6;
+const MIR_EVENTS_SEEN_PROB = 0.08;
+const MIR_EVENTS_ENTER_EMPTY_PROB = 0.10;
+const MIR_EVENTS_ENTER_EVICT_PROB = 0.15;
+const MIR_EVENTS_EVICT_HOLD_MS = 450;
+const MIR_EVENTS_STALE_MS = 4500;
+const MIR_EVENTS_MIN_DWELL_MS = 1800;
+
+const mirStatus = { silero: 'idle', yamnet: 'idle', firered: 'idle' };
+const mirVizState = {
+  speechHist: new Float32Array(64),
+  vocalsHist: new Float32Array(64),
+  eventsSlots: new Array(MIR_EVENTS_SLOT_COUNT).fill(null),
+  eventsCandidates: new Map(),
+  eventsLastUpdateMs: 0,
+  eventsLastMode: '',
+  eventsBadgeLeader: null,
+  latestFrame: null,
+};
+
+function isAnyMirPanelEnabled() {
+  return Boolean(
+    (toggleSpeechCb && toggleSpeechCb.checked) ||
+    (toggleVocalsCb && toggleVocalsCb.checked) ||
+    (toggleChordsCb && toggleChordsCb.checked) ||
+    (toggleEventsCb && toggleEventsCb.checked)
+  );
+}
+
+function getMirConfig() {
+  return {
+    speechEnabled: Boolean(toggleSpeechCb && toggleSpeechCb.checked),
+    speechMode: speechModeSelect ? speechModeSelect.value : 'firered-speech',
+    vocalsEnabled: Boolean(toggleVocalsCb && toggleVocalsCb.checked),
+    vocalsMode: vocalsModeSelect ? vocalsModeSelect.value : 'firered-vocals',
+    chordsEnabled: Boolean(toggleChordsCb && toggleChordsCb.checked),
+    chordsMode: chordsModeSelect ? chordsModeSelect.value : 'chroma-hmm',
+    eventsEnabled: Boolean(toggleEventsCb && toggleEventsCb.checked),
+    eventsMode: eventsModeSelect ? eventsModeSelect.value : 'yamnet-all',
+  };
+}
+
+function pushMirHistory(buf, value) {
+  buf.copyWithin(0, 1);
+  buf[buf.length - 1] = value;
+}
+
+function resetMirEventsSlots() {
+  mirVizState.eventsSlots.fill(null);
+  mirVizState.eventsCandidates.clear();
+  mirVizState.eventsLastUpdateMs = 0;
+  mirVizState.eventsBadgeLeader = null;
+}
+
+function updateMirEventsSlots(items, nowMs = performance.now()) {
+  const mode = eventsModeSelect ? eventsModeSelect.value : 'yamnet-all';
+  if (mirVizState.eventsLastMode && mirVizState.eventsLastMode !== mode) {
+    resetMirEventsSlots();
+  }
+  mirVizState.eventsLastMode = mode;
+
+  const dt = mirVizState.eventsLastUpdateMs > 0
+    ? Math.max(0.01, Math.min(0.25, (nowMs - mirVizState.eventsLastUpdateMs) / 1000))
+    : 0.05;
+  mirVizState.eventsLastUpdateMs = nowMs;
+
+  const incomingMap = new Map();
+  if (Array.isArray(items)) {
+    for (const item of items) {
+      const name = String(item?.name ?? item?.label ?? '').trim();
+      if (!name) continue;
+      const prob = Math.max(0, Math.min(1, item?.prob ?? item?.score ?? 0));
+      const prev = incomingMap.get(name) || 0;
+      if (prob > prev) incomingMap.set(name, prob);
+    }
+  }
+
+  const alphaAttack = 1 - Math.exp(-dt / 0.35);
+  const alphaRelease = 1 - Math.exp(-dt / 1.10);
+  const slots = mirVizState.eventsSlots;
+  const slottedNames = new Set();
+
+  // 1) Update probabilities & lastSeen timestamps for existing fixed slots, expiring stale items
+  for (let i = 0; i < slots.length; i++) {
+    const slot = slots[i];
+    if (!slot) continue;
+    const rawProb = incomingMap.get(slot.name) || 0;
+    const alpha = rawProb > slot.prob ? alphaAttack : alphaRelease;
+    slot.prob += (rawProb - slot.prob) * alpha;
+    slot.rawProb = rawProb;
+    if (rawProb >= MIR_EVENTS_SEEN_PROB) {
+      slot.lastSeenMs = nowMs;
+    }
+    if (nowMs - slot.lastSeenMs >= MIR_EVENTS_STALE_MS && slot.prob < 0.06) {
+      slots[i] = null;
+      continue;
+    }
+    if (nowMs - slot.lastSeenMs >= MIR_EVENTS_STALE_MS * 1.45) {
+      slots[i] = null;
+      continue;
+    }
+    slottedNames.add(slot.name);
+  }
+
+  // 2) Maintain debounce candidates for unslotted items
+  const candidates = mirVizState.eventsCandidates;
+  for (const [name, cand] of candidates) {
+    if (slottedNames.has(name) || nowMs - cand.lastSeenMs > 700) {
+      candidates.delete(name);
+    }
+  }
+
+  const incomingSorted = Array.from(incomingMap.entries()).sort((a, b) => b[1] - a[1]);
+
+  for (const [name, rawProb] of incomingSorted) {
+    if (slottedNames.has(name)) continue;
+    if (rawProb < MIR_EVENTS_ENTER_EMPTY_PROB) continue;
+
+    let cand = candidates.get(name);
+    if (!cand) {
+      cand = { firstSeenMs: nowMs, lastSeenMs: nowMs, prob: rawProb };
+      candidates.set(name, cand);
+    } else {
+      cand.lastSeenMs = nowMs;
+      cand.prob = cand.prob * 0.5 + rawProb * 0.5;
+    }
+
+    // Prefer claiming an empty slot immediately on first sighting
+    const emptyIdx = slots.findIndex((s) => s === null);
+    if (emptyIdx !== -1) {
+      slots[emptyIdx] = {
+        name,
+        prob: rawProb * 0.7,
+        rawProb,
+        firstSeenMs: nowMs,
+        lastSeenMs: nowMs,
+      };
+      slottedNames.add(name);
+      candidates.delete(name);
+      continue;
+    }
+
+    // All slots full: require strong/persisted newcomer before evicting the least-recently-seen slot
+    const heldEnough = nowMs - cand.firstSeenMs >= MIR_EVENTS_EVICT_HOLD_MS || rawProb >= 0.35;
+    if (rawProb < MIR_EVENTS_ENTER_EVICT_PROB || !heldEnough) continue;
+
+    let victimIdx = -1;
+    let oldestSeenMs = Infinity;
+    let lowestProb = Infinity;
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i];
+      if (!s) continue;
+      if (nowMs - s.firstSeenMs < MIR_EVENTS_MIN_DWELL_MS) continue;
+      // Do not evict an actively strong item for a weaker newcomer
+      if (nowMs - s.lastSeenMs < 900 && s.prob >= rawProb - 0.05) continue;
+      if (
+        s.lastSeenMs < oldestSeenMs - 150 ||
+        (Math.abs(s.lastSeenMs - oldestSeenMs) <= 150 && s.prob < lowestProb)
+      ) {
+        oldestSeenMs = s.lastSeenMs;
+        lowestProb = s.prob;
+        victimIdx = i;
+      }
+    }
+
+    if (victimIdx !== -1) {
+      slottedNames.delete(slots[victimIdx].name);
+      slots[victimIdx] = {
+        name,
+        prob: rawProb * 0.7,
+        rawProb,
+        firstSeenMs: nowMs,
+        lastSeenMs: nowMs,
+      };
+      slottedNames.add(name);
+      candidates.delete(name);
+    }
+  }
+
+  // 3) Smoothly pick badge leader from occupied slots with hysteresis
+  let currentLeaderSlot = null;
+  let bestSlot = null;
+  for (const s of slots) {
+    if (!s || s.prob < 0.08) continue;
+    if (s.name === mirVizState.eventsBadgeLeader) currentLeaderSlot = s;
+    if (!bestSlot || s.prob > bestSlot.prob) bestSlot = s;
+  }
+  if (!bestSlot) {
+    mirVizState.eventsBadgeLeader = null;
+  } else if (!currentLeaderSlot || bestSlot.prob > currentLeaderSlot.prob + 0.08) {
+    mirVizState.eventsBadgeLeader = bestSlot.name;
+  }
+}
+
+function resetMirVizState() {
+  mirVizState.speechHist.fill(0);
+  mirVizState.vocalsHist.fill(0);
+  resetMirEventsSlots();
+  mirVizState.latestFrame = null;
+  updateMirBadges();
+  drawAllMirCanvases();
+}
+
+function setMirBadge(el, text, kind = '') {
+  if (!el) return;
+  el.textContent = text;
+  el.className = kind ? `spectrum-tile-badge ${kind}` : 'spectrum-tile-badge';
+}
+
+function resolveModelStatusForBadge(status) {
+  if (status === 'loading') return { text: 'Loading…', kind: 'is-status' };
+  if (status === 'missing') return { text: 'No model', kind: 'is-error' };
+  if (status === 'error') return { text: 'Error', kind: 'is-error' };
+  return null;
+}
+
+function updateMirBadges() {
+  const cfg = getMirConfig();
+  const f = mirVizState.latestFrame;
+
+  // Speech
+  if (!cfg.speechEnabled) {
+    setMirBadge(speechBadgeVal, '');
+  } else {
+    const reqStatus = cfg.speechMode === 'silero-vad'
+      ? mirStatus.silero
+      : (cfg.speechMode === 'firered-speech'
+        ? mirStatus.firered
+        : (cfg.speechMode === 'yamnet-speech' ? mirStatus.yamnet : 'ready'));
+    const st = resolveModelStatusForBadge(f?.speech?.status || reqStatus);
+    if (st) {
+      setMirBadge(speechBadgeVal, st.text, st.kind);
+    } else if (f?.speech) {
+      const pct = Math.round(f.speech.prob * 100);
+      setMirBadge(speechBadgeVal, `${pct}%`);
+    } else {
+      setMirBadge(speechBadgeVal, '');
+    }
+  }
+
+  // Vocals
+  if (!cfg.vocalsEnabled) {
+    setMirBadge(vocalsBadgeVal, '');
+  } else {
+    const reqStatus = cfg.vocalsMode === 'firered-vocals'
+      ? mirStatus.firered
+      : (cfg.vocalsMode === 'yamnet-vocals' ? mirStatus.yamnet : 'ready');
+    const st = resolveModelStatusForBadge(f?.vocals?.status || reqStatus);
+    if (st) {
+      setMirBadge(vocalsBadgeVal, st.text, st.kind);
+    } else if (f?.vocals) {
+      const pct = Math.round(f.vocals.prob * 100);
+      setMirBadge(vocalsBadgeVal, `${pct}%`);
+    } else {
+      setMirBadge(vocalsBadgeVal, '');
+    }
+  }
+
+  // Chords & Key (no top-corner pick)
+  setMirBadge(chordsBadgeVal, '');
+
+  // Instruments / Events (no top-corner pick; only show model load/error status if needed)
+  if (!cfg.eventsEnabled) {
+    setMirBadge(eventsBadgeVal, '');
+  } else {
+    const reqStatus = (cfg.eventsMode === 'yamnet-instruments' || cfg.eventsMode === 'yamnet-all')
+      ? mirStatus.yamnet
+      : 'ready';
+    const st = resolveModelStatusForBadge(f?.events?.status || reqStatus);
+    if (st) {
+      setMirBadge(eventsBadgeVal, st.text, st.kind);
+    } else {
+      setMirBadge(eventsBadgeVal, '');
+    }
+  }
+}
+
+function drawMirProbabilityTrace(canvas, hist, { enabled, strokeColor, fillTop, fillBottom }) {
+  const prep = prepareCanvas2D(canvas);
+  if (!prep) return;
+  const { ctx, width: w, height: h } = prep;
+  try {
+    if (!enabled) return;
+
+    const n = hist.length;
+    const padX = 2;
+    const drawW = Math.max(1, w - padX * 2);
+    const padY = 4;
+    const drawH = Math.max(1, h - padY * 2);
+
+    const grad = ctx.createLinearGradient(0, padY, 0, h);
+    grad.addColorStop(0, fillTop);
+    grad.addColorStop(1, fillBottom);
+
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = padX + (i / (n - 1)) * drawW;
+      const v = Math.max(0, Math.min(1, hist[i]));
+      const y = padY + (1 - v) * drawH;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.lineTo(padX + drawW, h);
+    ctx.lineTo(padX, h);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = padX + (i / (n - 1)) * drawW;
+      const v = Math.max(0, Math.min(1, hist[i]));
+      const y = padY + (1 - v) * drawH;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    // Live head indicator dot
+    const lastV = Math.max(0, Math.min(1, hist[n - 1]));
+    const lastY = padY + (1 - lastV) * drawH;
+    ctx.beginPath();
+    ctx.arc(padX + drawW - 1, lastY, 2 + lastV * 1.1, 0, Math.PI * 2);
+    ctx.fillStyle = lastV > 0.65 ? '#ffffff' : strokeColor;
+    ctx.fill();
+  } finally {
+    ctx.restore();
+  }
+}
+
+function drawMirSpeechCanvas() {
+  const enabled = Boolean(toggleSpeechCb && toggleSpeechCb.checked);
+  drawMirProbabilityTrace(mirSpeechCanvas, mirVizState.speechHist, {
+    enabled,
+    strokeColor: '#38bdf8',
+    fillTop: 'rgba(56, 189, 248, 0.38)',
+    fillBottom: 'rgba(56, 189, 248, 0.02)',
+  });
+}
+
+function drawMirVocalsCanvas() {
+  const enabled = Boolean(toggleVocalsCb && toggleVocalsCb.checked);
+  drawMirProbabilityTrace(mirVocalsCanvas, mirVizState.vocalsHist, {
+    enabled,
+    strokeColor: '#f472b6',
+    fillTop: 'rgba(244, 114, 182, 0.38)',
+    fillBottom: 'rgba(244, 114, 182, 0.02)',
+  });
+}
+
+function drawMirChordsCanvas() {
+  const prep = prepareCanvas2D(mirChordsCanvas);
+  if (!prep) return;
+  const { ctx, width: w, height: h } = prep;
+  try {
+    const enabled = Boolean(toggleChordsCb && toggleChordsCb.checked);
+    const chords = mirVizState.latestFrame?.chords;
+    const chroma = chords?.chroma;
+    const toneSet = new Set(Array.isArray(chords?.tones) ? chords.tones : []);
+
+    const padX = 5;
+    const labelH = 11;
+    const barAreaH = Math.max(8, h - labelH - 4);
+    const step = (w - padX * 2) / 12;
+    const barW = Math.max(3, step - 3);
+
+    ctx.font = '600 8px "JetBrains Mono", ui-monospace, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+
+    for (let i = 0; i < 12; i++) {
+      const x = padX + i * step + (step - barW) * 0.5;
+      const val = enabled && chroma ? Math.max(0, Math.min(1, chroma[i] || 0)) : 0;
+      const isTone = enabled && toneSet.has(i);
+
+      // Recessed track slot
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.1)';
+      ctx.fillRect(x, 3, barW, barAreaH);
+
+      if (val > 0.01) {
+        const bh = Math.max(2, val * barAreaH);
+        const by = 3 + (barAreaH - bh);
+        ctx.fillStyle = isTone ? '#c4b5fd' : 'rgba(167, 139, 250, 0.48)';
+        ctx.fillRect(x, by, barW, bh);
+        if (isTone) {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(x, by, barW, Math.min(2, bh));
+        }
+      }
+
+      ctx.fillStyle = isTone ? '#e9d5ff' : 'rgba(148, 163, 184, 0.55)';
+      ctx.fillText(MIR_PITCH_CLASSES[i], x + barW * 0.5, h - 1);
+    }
+  } finally {
+    ctx.restore();
+  }
+}
+
+function drawMirEventsCanvas() {
+  const prep = prepareCanvas2D(mirEventsCanvas);
+  if (!prep) return;
+  const { ctx, width: w, height: h } = prep;
+  try {
+    const enabled = Boolean(toggleEventsCb && toggleEventsCb.checked);
+    const slots = enabled ? mirVizState.eventsSlots : [];
+    const nowMs = performance.now();
+
+    // 2 columns x 3 rows = 6 fixed LRU slots inside the compact 44px well
+    const cols = 2;
+    const rows = Math.ceil(MIR_EVENTS_SLOT_COUNT / cols);
+    const padX = 3;
+    const padY = 3;
+    const colGap = 3;
+    const rowGap = 2;
+    const cellW = Math.max(10, (w - padX * 2 - colGap * (cols - 1)) / cols);
+    const rowH = Math.max(5, (h - padY * 2 - rowGap * (rows - 1)) / rows);
+    const showPct = cellW >= 122;
+
+    ctx.font = '600 9px "Inter", system-ui, sans-serif';
+    ctx.textBaseline = 'middle';
+
+    for (let idx = 0; idx < MIR_EVENTS_SLOT_COUNT; idx++) {
+      const col = idx % cols;
+      const r = Math.floor(idx / cols);
+      const x = padX + col * (cellW + colGap);
+      const y = padY + r * (rowH + rowGap);
+      const slot = slots[idx];
+
+      if (!slot) {
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.055)';
+        ctx.fillRect(x, y, cellW, rowH);
+        continue;
+      }
+
+      const prob = Math.max(0, Math.min(1, slot.prob || 0));
+      const staleFrac = Math.max(0, Math.min(1, (nowMs - slot.lastSeenMs) / MIR_EVENTS_STALE_MS));
+      // Perceptual brightness from estimated probability, gently fading out as it goes stale
+      const probBright = Math.pow(prob, 0.62);
+      const freshness = 1 - staleFrac * 0.68;
+      const bright = Math.max(0, Math.min(1, probBright * freshness));
+
+      // Uniformly shaded cell — brighter = higher probability
+      const fillAlpha = 0.045 + 0.42 * bright;
+      ctx.fillStyle = `rgba(52, 211, 153, ${fillAlpha.toFixed(3)})`;
+      ctx.fillRect(x, y, cellW, rowH);
+
+      // Subtle luminous border scaled by probability
+      const borderAlpha = 0.06 + 0.44 * bright;
+      ctx.strokeStyle = `rgba(110, 231, 183, ${borderAlpha.toFixed(3)})`;
+      ctx.lineWidth = 0.75;
+      ctx.strokeRect(x + 0.5, y + 0.5, cellW - 1, rowH - 1);
+
+      // Crisp left probability indicator pip
+      ctx.fillStyle = `rgba(110, 231, 183, ${(0.16 + 0.84 * bright).toFixed(3)})`;
+      ctx.fillRect(x, y, 2, rowH);
+
+      const midY = y + rowH * 0.5 + 0.5;
+      const pctText = `${Math.round(prob * 100)}%`;
+      const maxLabelW = Math.max(20, cellW - (showPct ? 30 : 8));
+      let label = slot.name;
+      if (ctx.measureText(label).width > maxLabelW) {
+        while (label.length > 2 && ctx.measureText(`${label}…`).width > maxLabelW) {
+          label = label.slice(0, -1);
+        }
+        label += '…';
+      }
+
+      // Text brightness smoothly scales from dim slate to crisp white with probability
+      const txtR = Math.round(148 + (255 - 148) * bright);
+      const txtG = Math.round(163 + (255 - 163) * bright);
+      const txtB = Math.round(184 + (255 - 184) * bright);
+      const txtA = (0.42 + 0.58 * bright) * Math.max(0.45, freshness);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = `rgba(${txtR}, ${txtG}, ${txtB}, ${txtA.toFixed(3)})`;
+      ctx.fillText(label, x + 5, midY);
+
+      if (showPct) {
+        const pctA = (0.30 + 0.70 * bright) * Math.max(0.45, freshness);
+        ctx.textAlign = 'right';
+        ctx.fillStyle = `rgba(110, 231, 183, ${pctA.toFixed(3)})`;
+        ctx.fillText(pctText, x + cellW - 3, midY);
+      }
+    }
+  } finally {
+    ctx.restore();
+  }
+}
+
+function drawAllMirCanvases() {
+  drawMirSpeechCanvas();
+  drawMirVocalsCanvas();
+  drawMirChordsCanvas();
+  drawMirEventsCanvas();
+}
 
 /** @type {{ el: SVGPolygonElement, order: number }[]} */
 const batteryTriCells = [];
@@ -840,12 +1411,11 @@ function initBatteryTriCells() {
         .map(([px, py]) => `${(cx + (px - cx) * shrink).toFixed(2)},${(cy + (py - cy) * shrink).toFixed(2)}`)
         .join(' ');
 
-      // 5 slanted 4-triangle chunks (pairIdx 0..4), each alternating ▲ ▼ ▲ ▼ along the 60° slant.
-      // Even chunks climb bottom-left -> top-right (0..3); odd chunks reverse top-right -> bottom-left (3..0).
+      // 5 slanted 4-triangle strips (pairIdx 0..4), each climbing bottom-left -> top-right (▲ ▼ ▲ ▼)
+      // so both battery fill and the charging pulse always flow cleanly from bottom to top.
       const chunkSize = rows * 2;
       const posInChunk = (rows - 1 - r) * 2 + (u % 2);
-      const snakeUp = pairIdx % 2 === 0;
-      const order = pairIdx * chunkSize + (snakeUp ? posInChunk : (chunkSize - 1 - posInChunk));
+      const order = pairIdx * chunkSize + posInChunk;
 
       const t = order / (totalCells - 1);
       const facetShade = (up ? 1.08 : 0.86) + (r === 0 ? 0.04 : -0.04);
@@ -926,6 +1496,7 @@ function setBatteryVisualLevel(percent) {
 }
 
 function resetBatteryTile() {
+  isLowBattery = false;
   batteryIsCharging = false;
   setBatteryVisualLevel(0);
   if (batteryTile) {
@@ -983,6 +1554,9 @@ function updateUiState() {
   if (!isConnected) {
     resetLightsLaneHistory();
   }
+  if (lightsLaneExpandBtn) {
+    updateLightsExpandOverlaySvg();
+  }
   syncLightsLaneLoop();
   syncScrollSpectrumHeight();
 
@@ -1005,22 +1579,14 @@ function updateUiState() {
     requestAnimationFrame(() => drawCapturePlayButton(performance.now()));
     syncCapturePlayLoop();
   }
+
+  if (isConnected && demoControls.isLightsEnabled && idleLightsPulseState.idleSinceMs !== null) {
+    applyDualSenseLights(lastEnergySample);
+  }
 }
 
-// --- Demo Audio-Reactive Lighting Policy (Non-Backtracking DullShark Cycle, Zero Rainbow / Zero White) ---
-// One-way loop staying strictly within the DullShark synthwave palette without backtracking:
-//   Forward arc:  Electric Cyan -> Electric Blue -> Vivid Violet -> Hot Pink
-//   Return arc:   Hot Pink -> Neon Ruby -> Deep Abyssal Ocean -> Electric Aqua-Teal -> Electric Cyan
-const DULLSHARK_LED_STOPS = [
-  [0.00, [0, 215, 255]],   // Electric cyan (beat 1 / downbeat)
-  [0.14, [0, 96, 255]],    // Electric cobalt blue
-  [0.28, [160, 0, 255]],   // Vivid violet
-  [0.44, [255, 0, 132]],   // Hot DullShark pink
-  [0.60, [232, 0, 44]],    // Neon ruby crimson
-  [0.74, [32, 18, 128]],   // Deep abyssal ocean trough (bridges crimson -> aqua without violet/white/rainbow)
-  [0.87, [0, 224, 188]],   // Electric aqua-teal
-  [1.00, [0, 215, 255]],   // Seamless wrap back to electric cyan
-];
+// --- Demo Audio-Reactive Lighting Policy (Active DualSense Colormap Cycle) ---
+let activeColormapStops = DEFAULT_COLORMAP_STOPS;
 
 const measurePhaseState = {
   beatsPerMeasure: 4,
@@ -1065,20 +1631,7 @@ function getMeasurePhase(nowMs) {
 }
 
 function sampleDullSharkLedCycle(phase) {
-  const t = ((phase % 1) + 1) % 1;
-  for (let i = 0; i < DULLSHARK_LED_STOPS.length - 1; i++) {
-    const [t0, c0] = DULLSHARK_LED_STOPS[i];
-    const [t1, c1] = DULLSHARK_LED_STOPS[i + 1];
-    if (t <= t1 || i === DULLSHARK_LED_STOPS.length - 2) {
-      const f = Math.max(0, Math.min(1, (t - t0) / Math.max(1e-6, t1 - t0)));
-      return [
-        c0[0] + (c1[0] - c0[0]) * f,
-        c0[1] + (c1[1] - c0[1]) * f,
-        c0[2] + (c1[2] - c0[2]) * f,
-      ];
-    }
-  }
-  return [0, 215, 255];
+  return sampleColormapStops(activeColormapStops, phase);
 }
 
 function computeLightsFromEnergy(
@@ -1124,6 +1677,72 @@ function computeLightsFromEnergy(
   return { rgb, playerLights, muteLight };
 }
 
+// Gentle breathing lightbar indicator when audio is silent and no other LEDs are active:
+//   - Dim red while capturing system audio
+//   - Dim green while connected and not capturing
+const IDLE_PULSE_DELAY_MS = 300;   // Brief silence grace window so short musical pauses don't flicker
+const IDLE_PULSE_PERIOD_MS = 3200; // Calm ~3.2s breathing cycle
+const IDLE_PULSE_TICK_MS = 40;     // 25 Hz check; HID state reports are only sent when integer RGB changes
+const IDLE_PULSE_FADE_IN_MS = 350; // Smooth ramp from dark into the dim trough floor
+const IDLE_PULSE_MIN_LEVEL = 4;
+const IDLE_PULSE_RED_PEAK = 64;
+const IDLE_PULSE_GREEN_PEAK = 52;
+
+const idleLightsPulseState = {
+  idleSinceMs: null,
+  timerId: null,
+};
+let lastSentLights = null;
+let lastActiveEnergyMs = 0;
+
+function computeIdlePulseRgb(nowMs, capturingActive) {
+  if (idleLightsPulseState.idleSinceMs === null) return [0, 0, 0];
+  const elapsedMs = nowMs - idleLightsPulseState.idleSinceMs - IDLE_PULSE_DELAY_MS;
+  if (elapsedMs <= 0) return [0, 0, 0];
+  const phase = (elapsedMs % IDLE_PULSE_PERIOD_MS) / IDLE_PULSE_PERIOD_MS;
+  const wave = 0.5 - 0.5 * Math.cos(phase * Math.PI * 2);
+  const fadeIn = Math.min(1, elapsedMs / IDLE_PULSE_FADE_IN_MS);
+  const peak = capturingActive ? IDLE_PULSE_RED_PEAK : IDLE_PULSE_GREEN_PEAK;
+  const level = Math.round(IDLE_PULSE_MIN_LEVEL * fadeIn + (peak - IDLE_PULSE_MIN_LEVEL) * wave);
+  return capturingActive ? [level, 0, 0] : [0, level, 0];
+}
+
+function stopIdleLightsPulse({ resetIdleSince = true } = {}) {
+  if (idleLightsPulseState.timerId !== null) {
+    clearInterval(idleLightsPulseState.timerId);
+    idleLightsPulseState.timerId = null;
+  }
+  if (resetIdleSince) {
+    idleLightsPulseState.idleSinceMs = null;
+  }
+}
+
+function ensureIdleLightsPulseTimer() {
+  if (idleLightsPulseState.timerId !== null) return;
+  idleLightsPulseState.timerId = setInterval(() => {
+    if (!demoControls.isLightsEnabled || !dualsense.isConnected) {
+      stopIdleLightsPulse();
+      return;
+    }
+    applyDualSenseLights(lastEnergySample);
+  }, IDLE_PULSE_TICK_MS);
+}
+
+function lightsEqual(a, b) {
+  if (!a || !b) return false;
+  if (a.muteLight !== b.muteLight) return false;
+  if (a.rgb[0] !== b.rgb[0] || a.rgb[1] !== b.rgb[1] || a.rgb[2] !== b.rgb[2]) return false;
+  const ap = a.playerLights;
+  const bp = b.playerLights;
+  return (
+    ap[0] === bp[0] &&
+    ap[1] === bp[1] &&
+    ap[2] === bp[2] &&
+    ap[3] === bp[3] &&
+    ap[4] === bp[4]
+  );
+}
+
 const LIGHTS_LANE_SPEED_MULT = 3;
 const LIGHTS_LANE_FADE_SEC = 6.0;
 const LIGHTS_LANE_MAX_HISTORY = 192;
@@ -1152,7 +1771,9 @@ const lightsLaneState = {
     r: 0, g: 0, b: 0, rgbMag: 0, intensity: 0, p: [0, 0, 0, 0, 0], mute: 0, hasSample: false,
     leftU: null, rightU: null, dLeftOffset: null, dRightOffset: null,
   },
-  history: [],
+  history: new Array(LIGHTS_LANE_MAX_HISTORY).fill(null),
+  historyHead: 0,
+  historyCount: 0,
   scrollPhase: 0,
   rowOffset: 0,
   lastFrameMs: 0,
@@ -1160,7 +1781,141 @@ const lightsLaneState = {
   clearedWhileIdle: false,
   bloomMips: null,
   towerDrawList: [],
+  ledFalloffKey: '',
+  ledFalloff: null,
+  ledMaskFalloff: null,
+  rowGlows: null,
 };
+
+function pushLightsHistory(snap) {
+  lightsLaneState.history[lightsLaneState.historyHead] = snap;
+  lightsLaneState.historyHead = (lightsLaneState.historyHead + 1) % LIGHTS_LANE_MAX_HISTORY;
+  if (lightsLaneState.historyCount < LIGHTS_LANE_MAX_HISTORY) {
+    lightsLaneState.historyCount++;
+  }
+}
+
+function getLightsHistoryAt(ageIdx) {
+  if (ageIdx < 0 || ageIdx >= lightsLaneState.historyCount) return null;
+  const idx = (lightsLaneState.historyHead - 1 - ageIdx + LIGHTS_LANE_MAX_HISTORY) % LIGHTS_LANE_MAX_HISTORY;
+  return lightsLaneState.history[idx];
+}
+
+// 16-bucket coordinate batchers for Player LED crystal prisms (collapses ~28k fills -> ~1k fills in expanded mode)
+const PLAYER_FLAT_BUCKETS = 16;
+const buildBucketAlphaLut = (r, g, b, scale) => Array.from({ length: PLAYER_FLAT_BUCKETS }, (_, i) => {
+  const a = ((i + 0.5) / PLAYER_FLAT_BUCKETS) * scale;
+  return `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
+});
+const playerFlatBucketLut = buildBucketAlphaLut(255, 255, 255, 0.50);
+const PLAYER_WALL_UP_BR_16 = buildBucketAlphaLut(162, 180, 206, 0.42);
+const PLAYER_WALL_UP_BL_16 = buildBucketAlphaLut(118, 134, 162, 0.42);
+const PLAYER_WALL_UP_FR_16 = buildBucketAlphaLut(232, 240, 250, 0.42);
+const PLAYER_WALL_DN_FR_16 = buildBucketAlphaLut(225, 236, 248, 0.42);
+const PLAYER_WALL_DN_FL_16 = buildBucketAlphaLut(168, 186, 212, 0.42);
+
+const playerFlatBuckets = Array.from({ length: PLAYER_FLAT_BUCKETS }, () => new Float32Array(256 * 6));
+const playerFlatBucketCounts = new Int32Array(PLAYER_FLAT_BUCKETS);
+
+const createQuadBatcher = () => ({
+  buckets: Array.from({ length: PLAYER_FLAT_BUCKETS }, () => new Float32Array(64 * 8)),
+  counts: new Int32Array(PLAYER_FLAT_BUCKETS),
+  hasAny: false,
+});
+const playerWallBatch0 = createQuadBatcher();
+const playerWallBatch1 = createQuadBatcher();
+const playerWallBatch2 = createQuadBatcher();
+
+function pushPlayerQuad(batch, bucketIdx, x0, y0, x1, y1, x2, y2, x3, y3) {
+  let buf = batch.buckets[bucketIdx];
+  const off = batch.counts[bucketIdx];
+  if (off + 8 > buf.length) {
+    const grown = new Float32Array(buf.length * 2);
+    grown.set(buf);
+    batch.buckets[bucketIdx] = grown;
+    buf = grown;
+  }
+  buf[off] = x0;
+  buf[off + 1] = y0;
+  buf[off + 2] = x1;
+  buf[off + 3] = y1;
+  buf[off + 4] = x2;
+  buf[off + 5] = y2;
+  buf[off + 6] = x3;
+  buf[off + 7] = y3;
+  batch.counts[bucketIdx] = off + 8;
+  batch.hasAny = true;
+}
+
+function flushPlayerQuadBatch(ctx, batch, colorLut) {
+  if (!batch.hasAny) return;
+  const buckets = batch.buckets;
+  const counts = batch.counts;
+  for (let b = 0; b < PLAYER_FLAT_BUCKETS; b++) {
+    const len = counts[b];
+    if (len === 0) continue;
+    const buf = buckets[b];
+    ctx.beginPath();
+    for (let i = 0; i < len; i += 8) {
+      ctx.moveTo(buf[i], buf[i + 1]);
+      ctx.lineTo(buf[i + 2], buf[i + 3]);
+      ctx.lineTo(buf[i + 4], buf[i + 5]);
+      ctx.lineTo(buf[i + 6], buf[i + 7]);
+      ctx.closePath();
+    }
+    ctx.fillStyle = colorLut[b];
+    ctx.fill();
+    counts[b] = 0;
+  }
+  batch.hasAny = false;
+}
+
+function pushPlayerFlatTri(bucketIdx, x0, y0, x1, y1, x2, y2) {
+  let buf = playerFlatBuckets[bucketIdx];
+  const off = playerFlatBucketCounts[bucketIdx];
+  if (off + 6 > buf.length) {
+    const grown = new Float32Array(buf.length * 2);
+    grown.set(buf);
+    playerFlatBuckets[bucketIdx] = grown;
+    buf = grown;
+  }
+  buf[off] = x0;
+  buf[off + 1] = y0;
+  buf[off + 2] = x1;
+  buf[off + 3] = y1;
+  buf[off + 4] = x2;
+  buf[off + 5] = y2;
+  playerFlatBucketCounts[bucketIdx] = off + 6;
+}
+
+function flushPlayerFlatBuckets(ctx) {
+  for (let b = 0; b < PLAYER_FLAT_BUCKETS; b++) {
+    const len = playerFlatBucketCounts[b];
+    if (len === 0) continue;
+    const buf = playerFlatBuckets[b];
+    ctx.beginPath();
+    for (let i = 0; i < len; i += 6) {
+      ctx.moveTo(buf[i], buf[i + 1]);
+      ctx.lineTo(buf[i + 2], buf[i + 3]);
+      ctx.lineTo(buf[i + 4], buf[i + 5]);
+      ctx.closePath();
+    }
+    ctx.fillStyle = playerFlatBucketLut[b];
+    ctx.fill();
+    playerFlatBucketCounts[b] = 0;
+  }
+}
+
+// Reusable typed scratch buffers for drawLightbarTowerPrism (zero per-prism array allocations)
+const towerScratchBu = new Float64Array(3);
+const towerScratchBd = new Float64Array(3);
+const towerScratchBx = new Float64Array(3);
+const towerScratchBy = new Float64Array(3);
+const towerScratchTy = new Float64Array(3);
+const TOWER_RGB_SCALE_LUT = Float32Array.from({ length: 256 }, (_, maxRgb) => (
+  maxRgb > 0 ? Math.max(1.15, Math.pow(maxRgb / 255, 0.65) / (maxRgb / 255)) : 1.15
+));
+const TOWER_H_CURVE_LUT = Float32Array.from({ length: 256 }, (_, i) => Math.pow(i / 255, 0.9));
 
 function applyLightsEmissiveBloom(ctx, srcCanvas, width, height) {
   // Ultra-cheap 3-level bilinear mip bloom (~2,600 px total, zero shadowBlur/filter cost)
@@ -1268,22 +2023,61 @@ function hasLightsLaneActivity() {
   if (lightsLaneState.pending.hasSample && isLightsSampleLit(lightsLaneState.pending)) {
     return true;
   }
-  for (let i = 0; i < lightsLaneState.history.length; i++) {
-    if (isLightsSampleLit(lightsLaneState.history[i])) return true;
+  for (let i = 0; i < lightsLaneState.historyCount; i++) {
+    if (isLightsSampleLit(getLightsHistoryAt(i))) return true;
   }
   return false;
+}
+
+// Cached canvas CSS dimensions updated via ResizeObserver to avoid synchronous reflow inside rAF
+const canvasCssSizeCache = new WeakMap();
+const observedCssCanvases = new WeakSet();
+const canvasCssSizeObserver = typeof ResizeObserver !== 'undefined'
+  ? new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const el = entry.target;
+        const rect = entry.contentRect;
+        if (el instanceof HTMLCanvasElement && rect) {
+          canvasCssSizeCache.set(el, { w: rect.width, h: rect.height });
+        }
+      }
+    })
+  : null;
+
+function getCachedCanvasCssSize(canvas) {
+  let cached = canvasCssSizeCache.get(canvas);
+  if (!cached || cached.w <= 0 || cached.h <= 0) {
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    cached = { w, h };
+    if (canvasCssSizeObserver && !observedCssCanvases.has(canvas)) {
+      observedCssCanvases.add(canvas);
+      canvasCssSizeObserver.observe(canvas);
+    }
+    if (w > 0 && h > 0) {
+      canvasCssSizeCache.set(canvas, cached);
+    }
+  }
+  return cached;
 }
 
 /**
  * Resize a 2D canvas to match its DPR backing store, clear the entire device-pixel
  * buffer at identity transform (avoiding 1px fractional-DPR edge strips), and apply DPR scaling.
  */
-function prepareCanvas2D(canvas, cssW = canvas ? canvas.clientWidth : 0, cssH = canvas ? canvas.clientHeight : 0) {
+function prepareCanvas2D(canvas, cssW = null, cssH = null) {
   if (!(canvas instanceof HTMLCanvasElement)) return null;
-  if (cssW <= 0 || cssH <= 0) return null;
+  let w = cssW;
+  let h = cssH;
+  if (w === null || h === null) {
+    const cached = getCachedCanvasCssSize(canvas);
+    if (w === null) w = cached.w;
+    if (h === null) h = cached.h;
+  }
+  if (w <= 0 || h <= 0) return null;
   const dpr = window.devicePixelRatio || 1;
-  const tw = Math.round(cssW * dpr);
-  const th = Math.round(cssH * dpr);
+  const tw = Math.round(w * dpr);
+  const th = Math.round(h * dpr);
   if (canvas.width !== tw || canvas.height !== th) {
     canvas.width = tw;
     canvas.height = th;
@@ -1294,7 +2088,7 @@ function prepareCanvas2D(canvas, cssW = canvas ? canvas.clientWidth : 0, cssH = 
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, tw, th);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, width: cssW, height: cssH, dpr, tw, th };
+  return { ctx, width: w, height: h, dpr, tw, th };
 }
 
 function recordLightsLaneSample(lights, rawIntensity = null) {
@@ -1353,7 +2147,9 @@ function resetLightsLaneHistory() {
     r: 0, g: 0, b: 0, rgbMag: 0, intensity: 0, p: [0, 0, 0, 0, 0], mute: 0, hasSample: false,
     leftU: null, rightU: null, dLeftOffset: null, dRightOffset: null,
   };
-  lightsLaneState.history = [];
+  lightsLaneState.history.fill(null);
+  lightsLaneState.historyHead = 0;
+  lightsLaneState.historyCount = 0;
   lightsLaneState.scrollPhase = 0;
   lightsLaneState.lastFrameMs = 0;
   lightsLaneState.clearedWhileIdle = false;
@@ -1372,16 +2168,55 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
   const { ctx, width, height } = prep;
 
   // Compute exact 60° equilateral triangle geometry in foreground highway space:
-  //   5 ground Player LED lanes (3 triangle-widths = 6 ▲▼ tris each) + 2 Mute LED lanes (1 triangle-width = 2 ▲▼ tris each)
-  const PLAYER_LANE_TRIS = 6;
-  const MUTE_LANE_TRIS = 2;
+  //   - Unified full-width Player LED diffuser strip spanning [-roadHalfU, +roadHalfU]
+  //     with optical Gaussian plastic falloff around the 5 DualSense Player LEDs
+  //   - Single wide solid-color Mute LED zigzag lane running underground beneath center P3
   const padX = 4;
   const usableW = Math.max(40, width - padX * 2);
-  const gap = Math.max(2.4, Math.min(4.6, width * 0.019));
+  const gap = Math.max(2.4, Math.min(14, width * 0.019));
+  const maxCapHalfW = Math.max(4.8, Math.min(7.5, height * 0.04));
   const maxHalfW = (usableW - gap * 6) / 38;
-  const halfW = Math.max(2.8, Math.min(4.8, maxHalfW));
+  const halfW = Math.max(2.8, Math.min(maxCapHalfW, maxHalfW));
   const rowH = halfW * Math.sqrt(3);
-  const towerHalfW = Math.max(halfW * 1.35, 6.0);
+  const cx = width * 0.5;
+  const roadHalfU = Math.max(20, cx - padX);
+  const stripHalfU = roadHalfU * 1.06;
+
+  // Odd triangle count centers the middle triangle's centroid dead-on at u = 0 (Player LED 3)
+  // and ensures plenty of triangles beyond P1/P5 for the full outer bleed to fade to zero
+  const rawStripTris = Math.max(23, Math.ceil((stripHalfU * 2) / halfW) + 1);
+  const stripTris = (rawStripTris & 1) === 1 ? rawStripTris : rawStripTris + 1;
+  const stripStartU = -(stripTris + 1) * 0.5 * halfW;
+
+  // Real DualSense lower lightbar two-component optics (sharp pinpoint core + wider plastic bleed):
+  //   - Center LED (P3) has a brighter core and wider bleed reaching the same outer boundary
+  //     (~±0.50*roadHalfU) as the flanking inner pair (P2, P4)
+  //   - P1, P2, P4, P5 share the same tight core + medium-wide bleed; P1 & P5 sit far out
+  //     (±0.76*roadHalfU) with full falloff margin out to ±1.06*roadHalfU
+  const innerLedU = 0.24 * roadHalfU;
+  const outerLedU = 0.76 * roadHalfU;
+  const playerLedCenters = [
+    -outerLedU,
+    -innerLedU,
+    0,
+    innerLedU,
+    outerLedU,
+  ];
+  const sideCoreSigma = 0.045 * roadHalfU;
+  const centerCoreSigma = 0.062 * roadHalfU;
+  const sideBleedSigma = 0.165 * roadHalfU;
+  const centerBleedSigma = 0.31 * roadHalfU;
+  const playerLedCoreSigmas = [sideCoreSigma, sideCoreSigma, centerCoreSigma, sideCoreSigma, sideCoreSigma];
+  const playerLedBleedSigmas = [sideBleedSigma, sideBleedSigma, centerBleedSigma, sideBleedSigma, sideBleedSigma];
+  const playerLedBleedWeights = [0.38, 0.38, 0.44, 0.38, 0.38];
+  const playerLedPeaks = [0.88, 0.88, 1.0, 0.88, 0.88];
+
+  // Single wide underground Mute LED lane centered under P3 so its solid amber glow
+  // shines clearly through P3's translucent diffuser falloff
+  const muteTargetW = 0.42 * roadHalfU;
+  const muteTris = Math.max(6, Math.round((muteTargetW / halfW - 1) / 2) * 2);
+  const muteStartU = -(muteTris + 1) * 0.5 * halfW;
+  const towerHalfW = Math.max(halfW * 1.35, width * 0.022, 6.0);
 
   // Advance scrolling at 3x spectrum speed for higher temporal resolution without shrinking triangles
   const basePxPerSec = waterfallVisualizer ? waterfallVisualizer.pixelsPerSecond : (220 / 3.5);
@@ -1393,31 +2228,11 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
 
   stepLightsHighwayCamera(nowMs);
 
-  // Symmetric ground lane layout matching real DualSense Player LED proportions:
-  //   P2 & P4 sit snugly beside center P3, with 1-triangle-wide Mute LED strips centered midway between P2|P3 and P3|P4;
-  //   P1 & P5 sit wide out near the left/right edges (±0.84*cx)
-  const cx = width * 0.5;
-  const laneSpanHalf = (PLAYER_LANE_TRIS + 1) * 0.5 * halfW; // 3.5 * halfW -> exact Player lane center offset
-  const muteSpanHalf = (MUTE_LANE_TRIS + 1) * 0.5 * halfW;   // 1.5 * halfW -> exact Mute lane center offset
-  const innerGap = Math.max(2.0, gap * 0.75);
-  // Minimum P3->P4 center distance that fits a 1-triangle Mute lane with equal `innerGap` on both sides
-  const minInnerCenterU = (PLAYER_LANE_TRIS + MUTE_LANE_TRIS) * halfW + innerGap * 2;
-  const innerCenterU = Math.max(minInnerCenterU, cx * 0.27);
-  const outerCenterU = Math.max(innerCenterU + PLAYER_LANE_TRIS * halfW + gap * 1.5, cx * 0.84);
-  const lane3P3U = -laneSpanHalf;
-  const lane4U = innerCenterU - laneSpanHalf;
-  const lane5U = outerCenterU - laneSpanHalf;
-  const lane2U = -innerCenterU - laneSpanHalf;
-  const lane1U = -outerCenterU - laneSpanHalf;
-  const muteLeftU = -innerCenterU * 0.5 - muteSpanHalf;
-  const muteRightU = innerCenterU * 0.5 - muteSpanHalf;
-  const playerLaneUs = [lane1U, lane2U, lane3P3U, lane4U, lane5U];
-
   // Reverse Guitar Hero perspective highway framing the full 6s light history:
   //   - Lateral pan is strictly bounded between Player LED 1 & Player LED 5 centers and pulls back to center
   //   - Camera altitude camWorldH stays strictly below maxTowerH so peak tower tops are always above the camera
   //   - zNear is solved directly from camWorldH so road d = 0 always enters flush at the bottom edge (zero black gap)
-  //   - Each new Lightbar tower spawns at a scattered lateral distance beyond the outer Player LEDs, with its
+  //   - Each new Lightbar tower spawns at a scattered lateral distance beyond the outer diffuser edge, with its
   //     exact Star Guitar screen-edge depth frozen at spawn time so placed towers stay anchored in 3D world space
   const maxDist = LIGHTS_LANE_FADE_SEC * pxPerSec;
   const refDist = 3.0 * pxPerSec;
@@ -1429,14 +2244,15 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
   const maxTowerH = height * 1.18;
   const camWorldH = maxTowerH * (0.44 + 0.36 * camY); // capped at 0.80 * maxTowerH (always below peak tower tops)
   const zNear = Math.max(20, (zRef * camWorldH) / ySpan); // guarantees projectY(_, 0, 0) === yBottom at every camY
-  const p5CenterU = lane5U + laneSpanHalf; // symmetric with p1CenterU = -(lane5U + laneSpanHalf)
+  const muteUndergroundY = -maxTowerH * 0.16; // deep underground layer beneath the translucent Player LED road
+  const p5CenterU = playerLedCenters[4]; // symmetric with p1CenterU = -p5CenterU
   const camWorldX = camX * p5CenterU;
   const minProjZ = zNear * 0.55;
 
-  // Scatter towers anywhere beyond the outer Player LEDs out into the distance,
+  // Scatter towers anywhere beyond the outer diffuser strip out into the distance,
   // biasing higher-intensity lights farther from the camera while preserving organic left/right scatter,
   // and constrained per-side so each newly spawned tower enters right at the current screen edge (d >= 0)
-  const laneOuterClearU = lane5U + (PLAYER_LANE_TRIS + 1) * halfW + gap * 2.5;
+  const laneOuterClearU = stripHalfU + gap * 1.5;
   const edgeSpanU = cx * (zNear / Math.max(1, zRef));
   const minLeftInnerU = Math.max(laneOuterClearU, -camWorldX + edgeSpanU + 4);
   const minRightInnerU = Math.max(laneOuterClearU, camWorldX + edgeSpanU + 4);
@@ -1497,10 +2313,7 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
       };
     }
 
-    lightsLaneState.history.unshift(snap);
-    if (lightsLaneState.history.length > LIGHTS_LANE_MAX_HISTORY) {
-      lightsLaneState.history.length = LIGHTS_LANE_MAX_HISTORY;
-    }
+    pushLightsHistory(snap);
     // Seed next interval with live state; defer tower placement until lit so intensity sets its distance
     pend.r = active ? cur.rgb[0] : 0;
     pend.g = active ? cur.rgb[1] : 0;
@@ -1559,11 +2372,11 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
   const shrink = Math.max(0.84, Math.min(0.92, 1 - (1.5 * 0.88) / rowH));
   const scrollPx = lightsLaneState.scrollPhase * rowH;
   const maxRows = Math.min(
-    lightsLaneState.history.length + 1,
+    lightsLaneState.historyCount + 1,
     Math.ceil((maxDist + rowH) / rowH) + 1
   );
 
-  const drawProjectedTri = (u0, d0, u1, d1, u2, d2, fillStyle) => {
+  const traceProjectedTri = (u0, d0, u1, d1, u2, d2, yH = 0) => {
     const cu = (u0 + u1 + u2) / 3;
     const cd = (d0 + d1 + d2) / 3;
     const iu0 = cu + (u0 - cu) * shrink;
@@ -1573,37 +2386,110 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
     const iu2 = cu + (u2 - cu) * shrink;
     const id2 = cd + (d2 - cd) * shrink;
 
-    ctx.beginPath();
-    ctx.moveTo(projectX(iu0, id0), projectY(iu0, id0));
-    ctx.lineTo(projectX(iu1, id1), projectY(iu1, id1));
-    ctx.lineTo(projectX(iu2, id2), projectY(iu2, id2));
+    ctx.moveTo(projectX(iu0, id0), projectY(iu0, id0, yH));
+    ctx.lineTo(projectX(iu1, id1), projectY(iu1, id1, yH));
+    ctx.lineTo(projectX(iu2, id2), projectY(iu2, id2, yH));
     ctx.closePath();
-    ctx.fillStyle = fillStyle;
+  };
+
+  const drawZigzagStrip = (u0, dFar, dNear, numTris, slantRight, fillUp, fillDown, yH = 0) => {
+    ctx.beginPath();
+    for (let k = 0; k < numTris; k++) {
+      const pointsUp = slantRight ? (k & 1) === 0 : (k & 1) === 1;
+      if (!pointsUp) continue;
+      traceProjectedTri(
+        u0 + (k + 1) * halfW, dFar,
+        u0 + k * halfW, dNear,
+        u0 + (k + 2) * halfW, dNear,
+        yH
+      );
+    }
+    ctx.fillStyle = fillUp;
+    ctx.fill();
+
+    ctx.beginPath();
+    for (let k = 0; k < numTris; k++) {
+      const pointsUp = slantRight ? (k & 1) === 0 : (k & 1) === 1;
+      if (pointsUp) continue;
+      traceProjectedTri(
+        u0 + k * halfW, dFar,
+        u0 + (k + 2) * halfW, dFar,
+        u0 + (k + 1) * halfW, dNear,
+        yH
+      );
+    }
+    ctx.fillStyle = fillDown;
     ctx.fill();
   };
 
-  const drawZigzagStrip = (u0, dFar, dNear, numTris, slantRight, fillUp, fillDown) => {
-    for (let k = 0; k < numTris; k++) {
-      const pointsUp = slantRight ? (k & 1) === 0 : (k & 1) === 1;
-      if (pointsUp) {
-        drawProjectedTri(
-          u0 + (k + 1) * halfW, dFar,
-          u0 + k * halfW, dNear,
-          u0 + (k + 2) * halfW, dNear,
-          fillUp
-        );
-      } else {
-        drawProjectedTri(
-          u0 + k * halfW, dFar,
-          u0 + (k + 2) * halfW, dFar,
-          u0 + (k + 1) * halfW, dNear,
-          fillDown
-        );
+  // Cache per-column two-component diffuser profile keyed on geometry (only recomputed on resize)
+  const falloffKey = `${width}|${height}|${stripTris}`;
+  let ledFalloff = lightsLaneState.ledFalloff;
+  if (lightsLaneState.ledFalloffKey !== falloffKey || !ledFalloff) {
+    ledFalloff = new Float32Array(5 * stripTris);
+    for (let i = 0; i < 5; i++) {
+      const center = playerLedCenters[i];
+      const coreSigma = playerLedCoreSigmas[i];
+      const bleedSigma = playerLedBleedSigmas[i];
+      const invCore2 = 1 / Math.max(1, coreSigma * coreSigma);
+      const invBleed2 = 1 / Math.max(1, bleedSigma * bleedSigma);
+      const bleedW = playerLedBleedWeights[i];
+      const coreW = 1 - bleedW;
+      const peak = playerLedPeaks[i];
+      const rowOff = i * stripTris;
+      for (let k = 0; k < stripTris; k++) {
+        const triU = stripStartU + (k + 1) * halfW;
+        const du = triU - center;
+        const du2 = du * du;
+        const w = peak * (coreW * Math.exp(-du2 * invCore2) + bleedW * Math.exp(-du2 * invBleed2));
+        ledFalloff[rowOff + k] = w >= 0.015 ? w : 0;
       }
     }
+    lightsLaneState.ledFalloff = ledFalloff;
+    lightsLaneState.ledMaskFalloff = new Array(32).fill(null);
+    lightsLaneState.ledFalloffKey = falloffKey;
+  }
+  const getLedMaskFalloff = (mask) => {
+    let arr = lightsLaneState.ledMaskFalloff[mask];
+    if (!arr) {
+      arr = new Float32Array(stripTris);
+      for (let k = 0; k < stripTris; k++) {
+        let g = 0;
+        if (mask & 1) g += ledFalloff[k];
+        if (mask & 2) g += ledFalloff[stripTris + k];
+        if (mask & 4) g += ledFalloff[stripTris * 2 + k];
+        if (mask & 8) g += ledFalloff[stripTris * 3 + k];
+        if (mask & 16) g += ledFalloff[stripTris * 4 + k];
+        arr[k] = g <= 0.015 ? 0 : (g > 1 ? 1 : g);
+      }
+      lightsLaneState.ledMaskFalloff[mask] = arr;
+    }
+    return arr;
   };
 
-  const drawLightbarTowerPrism = (u0, d0, u1, d1, u2, d2, towerH, rawInt, lr, lg, lb, pointsUp, fadeAlpha) => {
+  // Precompute constant per-edge unit-normal lighting factors for ▲ and ▼ tower prisms once per frame
+  // (eliminates ~1,500 Math.hypot() square roots per frame inside drawLightbarTowerPrism)
+  const slantLen = Math.hypot(rowH, towerHalfW) || 1;
+  const slantNx = rowH / slantLen;
+  const slantNz = towerHalfW / slantLen;
+  const computeEdgeLight = (nx, nz) => {
+    const dot = Math.max(0, Math.min(1, 0.5 + 0.5 * (nx * 0.45 - nz * 0.89)));
+    return [0.66 + 0.34 * dot, 0.55 + 0.45 * dot];
+  };
+  // ▲ CW edges: e0=(top->right): (+rowH, +towerHalfW), e1=(right->left): (0, -2*towerHalfW), e2=(left->top): (-rowH, +towerHalfW)
+  const upL0 = computeEdgeLight(slantNx, slantNz);
+  const upL1 = computeEdgeLight(0, -1);
+  const upL2 = computeEdgeLight(-slantNx, slantNz);
+  const upEdgeShade = [upL0[0], upL1[0], upL2[0]];
+  const upEdgeLift = [upL0[1], upL1[1], upL2[1]];
+  // ▼ CW edges: e0=(left->right): (0, +2*towerHalfW), e1=(right->bottom): (+rowH, -towerHalfW), e2=(bottom->left): (-rowH, -towerHalfW)
+  const dnL0 = computeEdgeLight(0, 1);
+  const dnL1 = computeEdgeLight(slantNx, -slantNz);
+  const dnL2 = computeEdgeLight(-slantNx, -slantNz);
+  const dnEdgeShade = [dnL0[0], dnL1[0], dnL2[0]];
+  const dnEdgeLift = [dnL0[1], dnL1[1], dnL2[1]];
+
+  const drawLightbarTowerPrism = (u0, d0, u1, d1, u2, d2, towerH, rawInt, lr, lg, lb, pointsUp, wallAlpha, capAlpha, liftScale) => {
     const cu = (u0 + u1 + u2) / 3;
     const cd = (d0 + d1 + d2) / 3;
     const iu0 = cu + (u0 - cu) * shrink;
@@ -1615,32 +2501,39 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
 
     if (zNear + Math.max(id0, id1, id2) <= minProjZ) return;
 
-    const bu = [iu0, iu1, iu2];
-    const bd = [id0, id1, id2];
-    const bx = [projectX(iu0, id0), projectX(iu1, id1), projectX(iu2, id2)];
-    const by = [projectY(iu0, id0, 0), projectY(iu1, id1, 0), projectY(iu2, id2, 0)];
-    const ty = [projectY(iu0, id0, towerH), projectY(iu1, id1, towerH), projectY(iu2, id2, towerH)];
+    const bx0 = projectX(iu0, id0);
+    const bx1 = projectX(iu1, id1);
+    const bx2 = projectX(iu2, id2);
+    // Horizontal frustum cull: skip towers completely outside [0, width]
+    if ((bx0 < 0 && bx1 < 0 && bx2 < 0) || (bx0 > width && bx1 > width && bx2 > width)) return;
 
-    const wallAlpha = (0.94 * fadeAlpha).toFixed(3);
+    const bu = towerScratchBu;
+    const bd = towerScratchBd;
+    const bx = towerScratchBx;
+    const by = towerScratchBy;
+    const ty = towerScratchTy;
+    bu[0] = iu0; bu[1] = iu1; bu[2] = iu2;
+    bd[0] = id0; bd[1] = id1; bd[2] = id2;
+    bx[0] = bx0; bx[1] = bx1; bx[2] = bx2;
+    by[0] = projectY(iu0, id0, 0); by[1] = projectY(iu1, id1, 0); by[2] = projectY(iu2, id2, 0);
+    ty[0] = projectY(iu0, id0, towerH); ty[1] = projectY(iu1, id1, towerH); ty[2] = projectY(iu2, id2, towerH);
+
+    const edgeShade = pointsUp ? upEdgeShade : dnEdgeShade;
+    const edgeLift = pointsUp ? upEdgeLift : dnEdgeLift;
+    const baseCoreLift = (10 + 34 * rawInt) * liftScale;
     // Draw only front-facing vertical diffuser walls using CW outward normal in (u, d)
     for (let e = 0; e < 3; e++) {
-      const n = (e + 1) % 3;
+      const n = e === 2 ? 0 : e + 1;
       const p0u = bu[e];
       const p0d = bd[e];
       const p1u = bu[n];
       const p1d = bd[n];
       const nu = -(p1d - p0d);
       const nd = p1u - p0u;
-      const midU = (p0u + p1u) * 0.5;
-      const midD = (p0d + p1d) * 0.5;
-      if (nu * (camWorldX - midU) + nd * (-zNear - midD) <= 0) continue;
+      if (nu * (camWorldX - (p0u + p1u) * 0.5) + nd * (-zNear - (p0d + p1d) * 0.5) <= 0) continue;
 
-      const nLen = Math.hypot(nu, nd) || 1;
-      const nx = nu / nLen;
-      const nz = nd / nLen;
-      const lightDot = Math.max(0, Math.min(1, 0.5 + 0.5 * (nx * 0.45 - nz * 0.89)));
-      const shade = 0.66 + 0.34 * lightDot;
-      const coreLift = (10 + 34 * rawInt) * (0.55 + 0.45 * lightDot);
+      const shade = edgeShade[e];
+      const coreLift = baseCoreLift * edgeLift[e];
       const wr = Math.min(255, Math.round(lr * shade + coreLift));
       const wg = Math.min(255, Math.round(lg * shade + coreLift));
       const wb = Math.min(255, Math.round(lb * shade + coreLift));
@@ -1657,7 +2550,7 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
 
     // Draw luminous roof cap only when the camera is above the tower top
     if (camWorldH > towerH) {
-      const capLift = (pointsUp ? 26 : 16) + 28 * rawInt;
+      const capLift = ((pointsUp ? 26 : 16) + 28 * rawInt) * liftScale;
       const cr = Math.min(255, Math.round(lr + capLift));
       const cg = Math.min(255, Math.round(lg + capLift));
       const cb = Math.min(255, Math.round(lb + capLift));
@@ -1666,12 +2559,16 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
       ctx.lineTo(bx[1], ty[1]);
       ctx.lineTo(bx[2], ty[2]);
       ctx.closePath();
-      ctx.fillStyle = `rgba(${cr}, ${cg}, ${cb}, ${(0.98 * fadeAlpha).toFixed(3)})`;
+      ctx.fillStyle = `rgba(${cr}, ${cg}, ${cb}, ${capAlpha})`;
       ctx.fill();
     }
   };
 
   const drawLightbarTowerStrip = (u0, dFar, dNear, slantRight, towerH, rawInt, lr, lg, lb, fadeAlpha) => {
+    const dimAlpha = Math.min(1, 0.28 + rawInt * 4.2);
+    const liftScale = Math.min(1, rawInt * 3.5);
+    const wallAlpha = (0.94 * dimAlpha * fadeAlpha).toFixed(3);
+    const capAlpha = (0.98 * dimAlpha * fadeAlpha).toFixed(3);
     // Draw farther-centroid ▼ triangle first, then nearer-centroid ▲ triangle for exact far-to-near occlusion
     const firstK = slantRight ? 1 : 0;
     const secondK = slantRight ? 0 : 1;
@@ -1683,14 +2580,14 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
           u0 + (k + 1) * towerHalfW, dFar,
           u0 + (k + 2) * towerHalfW, dNear,
           u0 + k * towerHalfW, dNear,
-          towerH, rawInt, lr, lg, lb, true, fadeAlpha
+          towerH, rawInt, lr, lg, lb, true, wallAlpha, capAlpha, liftScale
         );
       } else {
         drawLightbarTowerPrism(
           u0 + k * towerHalfW, dFar,
           u0 + (k + 2) * towerHalfW, dFar,
           u0 + (k + 1) * towerHalfW, dNear,
-          towerH, rawInt, lr, lg, lb, false, fadeAlpha
+          towerH, rawInt, lr, lg, lb, false, wallAlpha, capAlpha, liftScale
         );
       }
     }
@@ -1713,12 +2610,111 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
           }
         : null;
     }
-    return lightsLaneState.history[r - 1] || null;
+    return getLightsHistoryAt(r - 1);
   };
 
   let drewAnyLit = false;
 
-  // Pass 1: Central road (Mute LED borders + Player LEDs 1..5), drawn far-to-near from the bottom edge
+  // Pass 1a: Underground Mute LED layer — single wide solid-color amber zigzag lane centered under P3
+  // Pass 1b: 3D Player LED crystal prism towers centered on ground level (-towerH/2 .. +towerH/2)
+  //          (drawn strictly far-to-near, ▼ before ▲, outer-to-inner toward camWorldX for exact 3D occlusion)
+  const maxPlayerTowerH = maxTowerH * 0.10;
+  if (!lightsLaneState.rowGlows || lightsLaneState.rowGlows.length !== stripTris) {
+    lightsLaneState.rowGlows = new Float32Array(stripTris);
+  }
+  const rowGlows = lightsLaneState.rowGlows;
+
+  const halfWShrink = halfW * shrink;
+  const WALL_EXTRUDE_MIN_PX = 1.1;
+
+  const queuePlayerLedPrism = (k, pointsUp, alpha, yBaseFar, yBaseNear, scaleFar, scaleNear, idFar, idNear) => {
+    const towerH = alpha * maxPlayerTowerH;
+    const halfH = towerH * 0.5;
+    const cu = stripStartU + (k + 1) * halfW;
+    const iuLeft = cu - halfWShrink;
+    const iuRight = cu + halfWShrink;
+
+    const screenH = towerH * scaleNear;
+    const drawWalls = screenH >= WALL_EXTRUDE_MIN_PX;
+    const halfFarPx = halfH * scaleFar;
+    const halfNearPx = halfH * scaleNear;
+    const tyFar = yBaseFar - halfFarPx;
+    const tyNear = yBaseNear - halfNearPx;
+    const bIdx = Math.max(0, Math.min(PLAYER_FLAT_BUCKETS - 1, Math.floor(alpha * PLAYER_FLAT_BUCKETS)));
+
+    if (pointsUp) {
+      const x0 = cx + (cu - camWorldX) * scaleFar;
+      const x1 = cx + (iuRight - camWorldX) * scaleNear;
+      const x2 = cx + (iuLeft - camWorldX) * scaleNear;
+      if ((x1 < 0 && x2 < 0) || (x1 > width && x2 > width)) return;
+
+      if (drawWalls) {
+        const byFar = yBaseFar + halfFarPx;
+        const byNear = yBaseNear + halfNearPx;
+        const halfD = (idFar + idNear) * 0.5;
+        const nu0 = idFar - idNear;
+        const nd0 = halfWShrink;
+        if (nu0 * (camWorldX - (cu + iuRight) * 0.5) + nd0 * (-zNear - halfD) > 0) {
+          pushPlayerQuad(playerWallBatch0, bIdx, x0, byFar, x1, byNear, x1, tyNear, x0, tyFar);
+        }
+        const nu2 = idNear - idFar;
+        const nd2 = halfWShrink;
+        if (nu2 * (camWorldX - (iuLeft + cu) * 0.5) + nd2 * (-zNear - halfD) > 0) {
+          pushPlayerQuad(playerWallBatch1, bIdx, x2, byNear, x0, byFar, x0, tyFar, x2, tyNear);
+        }
+        pushPlayerQuad(playerWallBatch2, bIdx, x1, byNear, x2, byNear, x2, tyNear, x1, tyNear);
+      }
+      pushPlayerFlatTri(bIdx, x0, tyFar, x1, tyNear, x2, tyNear);
+    } else {
+      const x0 = cx + (iuLeft - camWorldX) * scaleFar;
+      const x1 = cx + (iuRight - camWorldX) * scaleFar;
+      const x2 = cx + (cu - camWorldX) * scaleNear;
+      if ((x0 < 0 && x1 < 0) || (x0 > width && x1 > width)) return;
+
+      if (drawWalls) {
+        const byFar = yBaseFar + halfFarPx;
+        const byNear = yBaseNear + halfNearPx;
+        const halfD = (idFar + idNear) * 0.5;
+        const nu1 = idFar - idNear;
+        const nd1 = -halfWShrink;
+        if (nu1 * (camWorldX - (iuRight + cu) * 0.5) + nd1 * (-zNear - halfD) > 0) {
+          pushPlayerQuad(playerWallBatch0, bIdx, x1, byFar, x2, byNear, x2, tyNear, x1, tyFar);
+        }
+        const nu2 = idNear - idFar;
+        const nd2 = -halfWShrink;
+        if (nu2 * (camWorldX - (cu + iuLeft) * 0.5) + nd2 * (-zNear - halfD) > 0) {
+          pushPlayerQuad(playerWallBatch1, bIdx, x2, byNear, x0, byFar, x0, tyFar, x2, tyNear);
+        }
+      }
+      pushPlayerFlatTri(bIdx, x0, tyFar, x1, tyFar, x2, tyNear);
+    }
+  };
+
+  // Pass 1a: Draw full underground Mute LED lane first so translucent Player LED towers composite cleanly over it
+  for (let r = maxRows - 1; r >= 0; r--) {
+    const dNear = (r - 1) * rowH + scrollPx;
+    const dFar = r * rowH + scrollPx;
+    const rowCenterD = (r - 0.5) * rowH + scrollPx;
+    const ageSec = Math.max(0, rowCenterD / pxPerSec);
+    if (ageSec >= LIGHTS_LANE_FADE_SEC) continue;
+
+    const ageFrac = ageSec / LIGHTS_LANE_FADE_SEC;
+    const fadeT = Math.max(0, Math.min(1, (ageFrac - 0.50) / 0.50));
+    const fadeAlpha = 1 - fadeT * fadeT * (3 - 2 * fadeT);
+    if (fadeAlpha <= 0.01) continue;
+
+    const sample = getRowSample(r);
+    if (!sample || !sample.mute) continue;
+
+    drewAnyLit = true;
+    const rowId = lightsLaneState.rowOffset - r;
+    const slantRight = (rowId & 1) === 0;
+    const muteUp = `rgba(182, 120, 36, ${(0.72 * fadeAlpha).toFixed(3)})`;
+    const muteDown = `rgba(156, 84, 12, ${(0.70 * fadeAlpha).toFixed(3)})`;
+    drawZigzagStrip(muteStartU, dFar, dNear, muteTris, slantRight, muteUp, muteDown, muteUndergroundY);
+  }
+
+  // Pass 1b: Draw 3D translucent Player LED crystal towers far-to-near
   for (let r = maxRows - 1; r >= 0; r--) {
     const dNear = (r - 1) * rowH + scrollPx;
     const dFar = r * rowH + scrollPx;
@@ -1735,27 +2731,95 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
     const sample = getRowSample(r);
     if (!sample) continue;
 
+    const p = sample.p;
+    const pMask = (p[0] ? 1 : 0) | (p[1] ? 2 : 0) | (p[2] ? 4 : 0) | (p[3] ? 8 : 0) | (p[4] ? 16 : 0);
+    if (pMask === 0) continue;
+
+    drewAnyLit = true;
     const rowId = lightsLaneState.rowOffset - r;
     const slantRight = (rowId & 1) === 0;
+    const maskFalloff = getLedMaskFalloff(pMask);
 
-    // 1. Mute LED lanes: proper 1-triangle-wide strips centered symmetrically between P2|P3 and P3|P4
-    if (sample.mute) {
-      drewAnyLit = true;
-      const muteUp = `rgba(255, 204, 78, ${(0.98 * fadeAlpha).toFixed(3)})`;
-      const muteDown = `rgba(255, 146, 22, ${(0.96 * fadeAlpha).toFixed(3)})`;
-      drawZigzagStrip(muteLeftU, dFar, dNear, MUTE_LANE_TRIS, slantRight, muteUp, muteDown);
-      drawZigzagStrip(muteRightU, dFar, dNear, MUTE_LANE_TRIS, slantRight, muteUp, muteDown);
+    // Compute dithered opacity per column in this row (1 LUT lookup per column via 5-bit LED mask)
+    const rowHashBase = Math.imul(rowId, 374761393);
+    for (let k = 0; k < stripTris; k++) {
+      const glow = maskFalloff[k];
+      if (glow === 0) {
+        rowGlows[k] = 0;
+        continue;
+      }
+
+      // World-locked deterministic hash so dithered frosted-plastic grain scrolls smoothly with each row
+      let h = rowHashBase ^ Math.imul(k, 668265263);
+      h = Math.imul(h ^ (h >>> 13), 1274126177);
+      const grain = ((h ^ (h >>> 16)) >>> 0) / 4294967296 - 0.5;
+
+      const falloffMask = Math.min(1, 3.6 * glow * (1 - glow * 0.85));
+      const texturedGlow = glow + grain * 0.42 * falloffMask;
+      if (texturedGlow < 0.045) {
+        rowGlows[k] = 0;
+        continue;
+      }
+      const alpha = (texturedGlow > 1 ? 1 : texturedGlow) * fadeAlpha;
+      rowGlows[k] = alpha >= 0.02 ? alpha : 0;
     }
 
-    // 2. Player LED lanes 1, 2, 3 (drawn OVER Mute LED), 4, 5 — emissive ice-white micro-LEDs (3 triangles wide)
-    const plUp = `rgba(255, 255, 255, ${(0.99 * fadeAlpha).toFixed(3)})`;
-    const plDown = `rgba(218, 240, 255, ${(0.96 * fadeAlpha).toFixed(3)})`;
-    for (let i = 0; i < 5; i++) {
-      if (!sample.p[i]) continue;
-      drewAnyLit = true;
-      drawZigzagStrip(playerLaneUs[i], dFar, dNear, PLAYER_LANE_TRIS, slantRight, plUp, plDown);
+    const cdDn = (dFar + dFar + dNear) / 3;
+    const idDnFar = cdDn + (dFar - cdDn) * shrink;
+    const idDnNear = cdDn + (dNear - cdDn) * shrink;
+    const scaleDnFar = zRef / Math.max(minProjZ, zNear + idDnFar);
+    const scaleDnNear = zRef / Math.max(minProjZ, zNear + idDnNear);
+    const yDnFar = yHorizon + camWorldH * scaleDnFar;
+    const yDnNear = yHorizon + camWorldH * scaleDnNear;
+
+    const cdUp = (dFar + dNear + dNear) / 3;
+    const idUpFar = cdUp + (dFar - cdUp) * shrink;
+    const idUpNear = cdUp + (dNear - cdUp) * shrink;
+    const scaleUpFar = zRef / Math.max(minProjZ, zNear + idUpFar);
+    const scaleUpNear = zRef / Math.max(minProjZ, zNear + idUpNear);
+    const yUpFar = yHorizon + camWorldH * scaleUpFar;
+    const yUpNear = yHorizon + camWorldH * scaleUpNear;
+
+    // Fast path for distant flat rows (~75-85% of all rows): single linear pass directly into 16 flat buckets
+    const rowCanExtrude = maxPlayerTowerH * scaleUpNear >= WALL_EXTRUDE_MIN_PX || maxPlayerTowerH * scaleDnNear >= WALL_EXTRUDE_MIN_PX;
+    if (!rowCanExtrude) {
+      for (let k = 0; k < stripTris; k++) {
+        const a = rowGlows[k];
+        if (a <= 0) continue;
+        const pointsUp = slantRight ? (k & 1) === 0 : (k & 1) === 1;
+        if (pointsUp) {
+          queuePlayerLedPrism(k, true, a, yUpFar, yUpNear, scaleUpFar, scaleUpNear, idUpFar, idUpNear);
+        } else {
+          queuePlayerLedPrism(k, false, a, yDnFar, yDnNear, scaleDnFar, scaleDnNear, idDnFar, idDnNear);
+        }
+      }
+      continue;
     }
+
+    flushPlayerFlatBuckets(ctx);
+
+    // Foreground extruded rows: batch all walls + caps per parity (▼ then ▲) so draw calls drop ~20x
+    // while keeping exact far-to-near 3D occlusion between ▼, ▲, walls, and roof caps.
+    for (let k = slantRight ? 1 : 0; k < stripTris; k += 2) {
+      const a = rowGlows[k];
+      if (a <= 0) continue;
+      queuePlayerLedPrism(k, false, a, yDnFar, yDnNear, scaleDnFar, scaleDnNear, idDnFar, idDnNear);
+    }
+    flushPlayerQuadBatch(ctx, playerWallBatch0, PLAYER_WALL_DN_FR_16);
+    flushPlayerQuadBatch(ctx, playerWallBatch1, PLAYER_WALL_DN_FL_16);
+    flushPlayerFlatBuckets(ctx);
+
+    for (let k = slantRight ? 0 : 1; k < stripTris; k += 2) {
+      const a = rowGlows[k];
+      if (a <= 0) continue;
+      queuePlayerLedPrism(k, true, a, yUpFar, yUpNear, scaleUpFar, scaleUpNear, idUpFar, idUpNear);
+    }
+    flushPlayerQuadBatch(ctx, playerWallBatch0, PLAYER_WALL_UP_BR_16);
+    flushPlayerQuadBatch(ctx, playerWallBatch1, PLAYER_WALL_UP_BL_16);
+    flushPlayerQuadBatch(ctx, playerWallBatch2, PLAYER_WALL_UP_FR_16);
+    flushPlayerFlatBuckets(ctx);
   }
+  flushPlayerFlatBuckets(ctx);
 
   // Pass 2: Wide flanking Lightbar towers — each tower stays permanently anchored at its spawn-time depth offset
   //         and is depth-sorted far-to-near so camera movement never shifts placed towers or breaks occlusion
@@ -1810,11 +2874,13 @@ function drawLightsLaneDisplay(nowMs = performance.now()) {
     const dRightFar = r * rowH + scrollPx + rightOff;
     const rowId = lightsLaneState.rowOffset - r;
     const slantRight = (rowId & 1) === 0;
-    const lr = Math.min(255, Math.round(sample.r * 1.15));
-    const lg = Math.min(255, Math.round(sample.g * 1.15));
-    const lb = Math.min(255, Math.round(sample.b * 1.15));
+    const maxRgb = Math.max(sample.r, sample.g, sample.b) & 255;
+    const rgbScale = TOWER_RGB_SCALE_LUT[maxRgb];
+    const lr = Math.min(255, Math.round(sample.r * rgbScale));
+    const lg = Math.min(255, Math.round(sample.g * rgbScale));
+    const lb = Math.min(255, Math.round(sample.b * rgbScale));
     const rawInt = resolveTowerIntensity(sample.intensity, sample.r, sample.g, sample.b);
-    const towerH = Math.max(1.5, Math.pow(rawInt, 0.9) * maxTowerH);
+    const towerH = Math.max(1.5, TOWER_H_CURVE_LUT[Math.round(rawInt * 255)] * maxTowerH);
     pushTower(leftU, dLeftFar, dLeftNear, slantRight, towerH, rawInt, lr, lg, lb, fadeAlpha);
     pushTower(rightU, dRightFar, dRightNear, slantRight, towerH, rawInt, lr, lg, lb, fadeAlpha);
   }
@@ -1874,7 +2940,11 @@ function syncLightsLaneLoop() {
   }
 }
 
-function applyDualSenseLights(energy) {
+function applyDualSenseLights(energy, { forceSend = false, immediateIdle = false } = {}) {
+  if (!demoControls.isLightsEnabled || !dualsense.isConnected) {
+    stopIdleLightsPulse();
+    return;
+  }
   const nowMs = performance.now();
   const beatRemainMs = isAudioStreaming && lastBeatBlinkMs > 0 ? 110 - (nowMs - lastBeatBlinkMs) : 0;
   const downbeatRemainMs = isAudioStreaming && lastDownbeatBlinkMs > 0 ? 130 - (nowMs - lastDownbeatBlinkMs) : 0;
@@ -1884,8 +2954,41 @@ function applyDualSenseLights(energy) {
   const measurePhase = getMeasurePhase(nowMs);
   const lights = computeLightsFromEnergy(energy, isLowBattery, isBeatBlink, isDownbeatBlink, isMuted, measurePhase);
   const rawIntensity = Math.max(0, Math.min(1, (energy || 0) / 10));
-  const lightbarIntensity = isDownbeatBlink ? Math.max(rawIntensity, 0.92) : rawIntensity;
-  dualsense.setLights(lights);
+
+  const hasOtherLedActivity =
+    isLowBattery ||
+    rawIntensity > 0.015 ||
+    isBeatBlink ||
+    isDownbeatBlink ||
+    isMuted ||
+    lights.muteLight !== 0 ||
+    lights.rgb[0] > 0 || lights.rgb[1] > 0 || lights.rgb[2] > 0 ||
+    lights.playerLights.some(Boolean);
+
+  let lightbarIntensity = isDownbeatBlink ? Math.max(rawIntensity, 0.92) : rawIntensity;
+
+  if (!hasOtherLedActivity) {
+    if (idleLightsPulseState.idleSinceMs === null) {
+      idleLightsPulseState.idleSinceMs = immediateIdle ? nowMs - IDLE_PULSE_DELAY_MS : nowMs;
+    } else if (immediateIdle && nowMs - idleLightsPulseState.idleSinceMs < IDLE_PULSE_DELAY_MS) {
+      idleLightsPulseState.idleSinceMs = nowMs - IDLE_PULSE_DELAY_MS;
+    }
+    const capturingActive = isAudioStreaming || isCapturing;
+    lights.rgb = computeIdlePulseRgb(nowMs, capturingActive);
+    lightbarIntensity = Math.max(lights.rgb[0], lights.rgb[1], lights.rgb[2]) / 255;
+    ensureIdleLightsPulseTimer();
+  } else {
+    stopIdleLightsPulse();
+  }
+
+  if (forceSend || !lightsEqual(lights, lastSentLights)) {
+    lastSentLights = {
+      rgb: [lights.rgb[0], lights.rgb[1], lights.rgb[2]],
+      playerLights: [...lights.playerLights],
+      muteLight: lights.muteLight,
+    };
+    dualsense.setLights(lights);
+  }
   recordLightsLaneSample(lights, lightbarIntensity);
   if (orientationVisualizer) {
     orientationVisualizer.updateLights(lights);
@@ -1951,7 +3054,7 @@ async function ensureMasterAudioGraph() {
     }
 
     if (!registeredPitchContexts.has(audioContext)) {
-      const blob = new Blob([pitchTapWorkletCode], { type: 'application/javascript' });
+      const blob = new Blob([pitchTapWorkletCode + '\n' + mirTapWorkletCode], { type: 'application/javascript' });
       const workletUrl = URL.createObjectURL(blob);
       try {
         await audioContext.audioWorklet.addModule(workletUrl);
@@ -2067,6 +3170,28 @@ async function ensureMasterAudioGraph() {
         });
       };
 
+      // Full-band stereo tap for real-time MIR worker (Speech, Vocals, Chords, Instruments)
+      const mirTapNode = trackNode(new AudioWorkletNode(audioContext, 'mir-tap-processor', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        channelCount: 2,
+        channelCountMode: 'explicit',
+      }));
+      audioBusMerger.connect(mirTapNode);
+      mirTapNode.connect(dummyOutputGain);
+      mirTapNode.port.onmessage = (e) => {
+        if (!isMasterGraphActive || myGraphToken !== masterGraphToken) return;
+        const { left, right } = e.data || {};
+        if (!left || !right) return;
+        if (mirWorker && isAnyMirPanelEnabled() && mirWorkerPending < MAX_MIR_WORKER_PENDING) {
+          mirWorkerPending++;
+          mirWorker.postMessage(
+            { action: 'process-audio', left, right, currentTime: audioContext.currentTime },
+            [left.buffer, right.buffer]
+          );
+        }
+      };
+
       // Stereo PC speaker monitor bus (avoids summing L+R to mono at +6 dB)
       const localSpeakerGain = trackNode(audioContext.createGain());
       localSpeakerGain.gain.value = (!dualsense.isConnected && !isAudioStreaming) ? 1.0 : 0.0;
@@ -2157,6 +3282,9 @@ function teardownMasterAudioGraph() {
   measurePhaseState.beatInMeasure = 0;
   measurePhaseState.beatsSinceDownbeat = 0;
   if (beatWorker) beatWorker.postMessage({ action: 'reset' });
+  mirWorkerPending = 0;
+  if (mirWorker) mirWorker.postMessage({ action: 'reset' });
+  resetMirVizState();
   if (demoControls.isLightsEnabled && dualsense.isConnected) {
     applyDualSenseLights(0);
   }
@@ -2330,6 +3458,13 @@ let brandLogoShadowCanvas = null;
 let brandLogoShadowDpr = 0;
 let brandLogoCoastRafId = null;
 
+let logoColormapCatalog = null;
+let defaultColormapIndex = 0;
+let selectedColormapIndex = null;
+let hoveredLogoTriIndex = -1;
+let isHoveringBrandLogo = false;
+let lastLogoHoverHapticAt = 0;
+
 const BRAND_LOGO_SPEED_SCALE = 0.01; // ~100x slower glacial beat-synced drift across the title
 const BRAND_LOGO_STOP_EPS = 5e-6;
 
@@ -2491,8 +3626,29 @@ function ensureBrandLogoLayout() {
     const hash = Math.sin(gc * 12.9898 + r * 78.233) * 43758.5453;
     const micro = (hash - Math.floor(hash) - 0.5) * 0.12;
     const shade = (up ? 1.09 : 0.84) + (0.08 * (1 - ty)) + micro;
-    return { p0x, p0y, p1x, p1y, p2x, p2y, up, tx, shade };
+    return {
+      p0x, p0y, p1x, p1y, p2x, p2y,
+      x0, y0, x1, y1, x2, y2,
+      cx, cy, r, gc, up, tx, shade,
+    };
   });
+
+  // Pin the default DullShark colormap to the triangle all the way in the lower-left corner
+  let bestBottomLeftIdx = 0;
+  let bestBottomLeftScore = -Infinity;
+  for (let i = 0; i < tris.length; i++) {
+    const t = tris[i];
+    const score = t.r * 10000 - t.cx;
+    if (score > bestBottomLeftScore) {
+      bestBottomLeftScore = score;
+      bestBottomLeftIdx = i;
+    }
+  }
+  defaultColormapIndex = bestBottomLeftIdx;
+  if (selectedColormapIndex === null) {
+    selectedColormapIndex = defaultColormapIndex;
+  }
+  logoColormapCatalog = buildLogoColormapCatalog(tris, defaultColormapIndex);
 
   const upStrokePath = typeof Path2D !== 'undefined' ? new Path2D() : null;
   if (upStrokePath) {
@@ -2507,6 +3663,122 @@ function ensureBrandLogoLayout() {
 
   brandLogoLayout = { tris, cssW, cssH, upStrokePath };
   return brandLogoLayout;
+}
+
+function getActiveColormapIndex() {
+  ensureBrandLogoLayout();
+  if (!logoColormapCatalog || logoColormapCatalog.length === 0) return 0;
+  const fallback = selectedColormapIndex !== null ? selectedColormapIndex : defaultColormapIndex;
+  const idx = hoveredLogoTriIndex >= 0 ? hoveredLogoTriIndex : fallback;
+  return Math.max(0, Math.min(logoColormapCatalog.length - 1, idx));
+}
+
+function getActiveColormapStops() {
+  const idx = getActiveColormapIndex();
+  return (logoColormapCatalog && logoColormapCatalog[idx]?.stops) || DEFAULT_COLORMAP_STOPS;
+}
+
+function syncActiveColormap({ redrawLogo = true } = {}) {
+  const stops = getActiveColormapStops();
+  activeColormapStops = stops;
+  if (orientationVisualizer) {
+    orientationVisualizer.setColormap(stops);
+  }
+  if (waterfallVisualizer) {
+    waterfallVisualizer.setColormap(stops);
+  }
+  if (demoControls.isLightsEnabled && dualsense.isConnected) {
+    applyDualSenseLights(lastEnergySample);
+  }
+  if (redrawLogo) {
+    drawBrandLogo();
+  }
+}
+
+function pointInTriangle(px, py, x0, y0, x1, y1, x2, y2) {
+  const d1 = (px - x1) * (y0 - y1) - (x0 - x1) * (py - y1);
+  const d2 = (px - x2) * (y1 - y2) - (x1 - x2) * (py - y2);
+  const d3 = (px - x0) * (y2 - y0) - (x2 - x0) * (py - y0);
+  const hasNeg = (d1 < 0) || (d2 < 0) || (d3 < 0);
+  const hasPos = (d1 > 0) || (d2 > 0) || (d3 > 0);
+  return !(hasNeg && hasPos);
+}
+
+function hitTestBrandLogoTriangle(clientX, clientY) {
+  if (!brandLogoCanvas) return -1;
+  const layout = ensureBrandLogoLayout();
+  if (!layout) return -1;
+  const rect = brandLogoCanvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return -1;
+  const lx = ((clientX - rect.left) / rect.width) * layout.cssW;
+  const ly = ((clientY - rect.top) / rect.height) * layout.cssH;
+  const { tris } = layout;
+  for (let i = 0; i < tris.length; i++) {
+    const t = tris[i];
+    if (pointInTriangle(lx, ly, t.x0, t.y0, t.x1, t.y1, t.x2, t.y2)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function initBrandLogoColormapPicker() {
+  if (!brandLogoCanvas) return;
+  ensureBrandLogoLayout();
+
+  const handlePointerMove = (e) => {
+    const wasHovering = isHoveringBrandLogo;
+    isHoveringBrandLogo = true;
+    const hitIdx = hitTestBrandLogoTriangle(e.clientX, e.clientY);
+    brandLogoCanvas.style.cursor = hitIdx >= 0 ? 'pointer' : '';
+    if (hitIdx !== hoveredLogoTriIndex) {
+      hoveredLogoTriIndex = hitIdx;
+      if (hitIdx >= 0) {
+        const now = performance.now();
+        if (now - lastLogoHoverHapticAt >= 40) {
+          lastLogoHoverHapticAt = now;
+          haptics.trigger('hover');
+        }
+      }
+      syncActiveColormap({ redrawLogo: true });
+    } else if (!wasHovering) {
+      drawBrandLogo();
+    }
+    syncBrandLogoCoastLoop();
+  };
+
+  const handlePointerLeave = () => {
+    const hadHover = isHoveringBrandLogo || hoveredLogoTriIndex !== -1;
+    isHoveringBrandLogo = false;
+    brandLogoCanvas.style.cursor = '';
+    if (hoveredLogoTriIndex !== -1) {
+      hoveredLogoTriIndex = -1;
+      syncActiveColormap({ redrawLogo: true });
+    } else if (hadHover) {
+      drawBrandLogo();
+    }
+    syncBrandLogoCoastLoop();
+  };
+
+  const handlePointerDown = (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const hitIdx = hitTestBrandLogoTriangle(e.clientX, e.clientY);
+    if (hitIdx < 0) return;
+    isHoveringBrandLogo = true;
+    hoveredLogoTriIndex = hitIdx;
+    selectedColormapIndex = hitIdx;
+    haptics.trigger('select');
+    saveSettings();
+    syncActiveColormap({ redrawLogo: true });
+    const entry = logoColormapCatalog?.[hitIdx];
+    log(`[Colormap] Selected #${hitIdx}${entry?.name ? ` (${entry.name})` : ''}`);
+  };
+
+  brandLogoCanvas.addEventListener('pointerenter', handlePointerMove);
+  brandLogoCanvas.addEventListener('pointermove', handlePointerMove);
+  brandLogoCanvas.addEventListener('pointerleave', handlePointerLeave);
+  brandLogoCanvas.addEventListener('pointercancel', handlePointerLeave);
+  brandLogoCanvas.addEventListener('pointerdown', handlePointerDown);
 }
 
 let brandLogoStyledW = 0;
@@ -2560,11 +3832,13 @@ function drawBrandLogo() {
     ctx.drawImage(brandLogoShadowCanvas, 0, 0, cssW, cssH);
   }
 
-  // Pass 2: faceted triangular pixels scrolling through the non-backtracking DullShark color loop
+  // Pass 2: faceted triangular pixels scrolling through the active colormap loop
   const scrollPhase = brandLogoScrollState.scrollPhase;
-  for (const t of tris) {
+  const activeSelIdx = selectedColormapIndex !== null ? selectedColormapIndex : defaultColormapIndex;
+  for (let i = 0; i < tris.length; i++) {
+    const t = tris[i];
     const [br, bg, bb] = sampleDullSharkLedCycle(t.tx * 0.44 - scrollPhase);
-    // Keep the deep abyssal return trough crisply readable on the dark background
+    // Keep any deep return trough crisply readable on the dark background
     const maxCh = Math.max(br, bg, bb, 1);
     const floorBoost = maxCh < 165 ? 165 / maxCh : 1;
     const lift = t.up ? 14 : 0;
@@ -2585,6 +3859,71 @@ function drawBrandLogo() {
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
     ctx.lineWidth = 0.4;
     ctx.stroke(upStrokePath);
+  }
+
+  // Pass 3: While hovering the logo, light the currently selected colormap's triangle white
+  //         (pulsing with the detected beat if a beat lock is active)
+  if (isHoveringBrandLogo && activeSelIdx >= 0 && activeSelIdx < tris.length) {
+    const sel = tris[activeSelIdx];
+    const nowMs = performance.now();
+    const beatStaleMs = Math.max(2500, measurePhaseState.beatPeriodMs * 4);
+    const hasBeat =
+      brandLogoScrollState.hasBeatLock &&
+      brandLogoScrollState.lastBeatMs > 0 &&
+      nowMs - brandLogoScrollState.lastBeatMs < beatStaleMs;
+    const beatPulse = hasBeat ? Math.exp(-Math.max(0, nowMs - brandLogoScrollState.lastBeatMs) / 130) : 0;
+    const pulseScale = 1 + 0.34 * beatPulse;
+
+    const sx0 = sel.cx + (sel.p0x - sel.cx) * pulseScale;
+    const sy0 = sel.cy + (sel.p0y - sel.cy) * pulseScale;
+    const sx1 = sel.cx + (sel.p1x - sel.cx) * pulseScale;
+    const sy1 = sel.cy + (sel.p1y - sel.cy) * pulseScale;
+    const sx2 = sel.cx + (sel.p2x - sel.cx) * pulseScale;
+    const sy2 = sel.cy + (sel.p2y - sel.cy) * pulseScale;
+
+    ctx.save();
+    ctx.shadowColor = `rgba(255, 255, 255, ${(0.78 + 0.22 * beatPulse).toFixed(3)})`;
+    ctx.shadowBlur = 6 + 15 * beatPulse;
+    ctx.beginPath();
+    ctx.moveTo(sx0, sy0);
+    ctx.lineTo(sx1, sy1);
+    ctx.lineTo(sx2, sy2);
+    ctx.closePath();
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    if (beatPulse > 0.02) {
+      ctx.strokeStyle = `rgba(255, 255, 255, ${(0.55 + 0.45 * beatPulse).toFixed(3)})`;
+      ctx.lineWidth = 1.2 + 1.4 * beatPulse;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // Pass 4: Blue interactable outline around the hovered triangle
+  if (hoveredLogoTriIndex >= 0 && hoveredLogoTriIndex < tris.length) {
+    const hov = tris[hoveredLogoTriIndex];
+    const outlineScale = 1.12;
+    const ox0 = hov.cx + (hov.p0x - hov.cx) * outlineScale;
+    const oy0 = hov.cy + (hov.p0y - hov.cy) * outlineScale;
+    const ox1 = hov.cx + (hov.p1x - hov.cx) * outlineScale;
+    const oy1 = hov.cy + (hov.p1y - hov.cy) * outlineScale;
+    const ox2 = hov.cx + (hov.p2x - hov.cx) * outlineScale;
+    const oy2 = hov.cy + (hov.p2y - hov.cy) * outlineScale;
+
+    ctx.save();
+    ctx.shadowColor = 'rgba(56, 189, 248, 0.85)';
+    ctx.shadowBlur = 6;
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.96)';
+    ctx.lineWidth = 2;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(ox0, oy0);
+    ctx.lineTo(ox1, oy1);
+    ctx.lineTo(ox2, oy2);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
   }
 
   ctx.restore();
@@ -4230,6 +5569,20 @@ function updateBeatsBpmBadge() {
   }
 }
 
+// Track viewport visibility of upper cards so scrolled-off controls don't burn rAF work
+let isAudioCardVisible = true;
+let isConnectionCardVisible = true;
+if (typeof IntersectionObserver !== 'undefined') {
+  const cardVisObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.target === audioCard) isAudioCardVisible = entry.isIntersecting;
+      if (entry.target === spectralChartHeader) isConnectionCardVisible = entry.isIntersecting;
+    }
+  }, { threshold: 0 });
+  if (audioCard) cardVisObserver.observe(audioCard);
+  if (spectralChartHeader) cardVisObserver.observe(spectralChartHeader);
+}
+
 function startVisualizerLoop() {
   if (visualizerLoopId) cancelAnimationFrame(visualizerLoopId);
   updateBeatsBpmBadge();
@@ -4241,9 +5594,13 @@ function startVisualizerLoop() {
     visualizerLoopId = requestAnimationFrame(loop);
     try {
       perfHud.measure('visualizer.loop', () => {
-        if (brandLogoScrollState.hasBeatLock || brandLogoScrollState.smoothedRate > BRAND_LOGO_STOP_EPS) {
+        const nowMs = performance.now();
+        if (
+          isConnectionCardVisible &&
+          (brandLogoScrollState.hasBeatLock || brandLogoScrollState.smoothedRate > BRAND_LOGO_STOP_EPS || isHoveringBrandLogo)
+        ) {
           perfHud.measure('logo.draw', () => {
-            stepBrandLogoScroll(performance.now());
+            stepBrandLogoScroll(nowMs);
             drawBrandLogo();
           });
         }
@@ -4253,26 +5610,32 @@ function startVisualizerLoop() {
             waterfallVisualizer.render(audioContext.currentTime, currentEnergy);
           });
         }
-        if (dualsense.controls.isHapticsEnabled) {
-          perfHud.measure('filter.draw', () => {
-            drawFilterResponse();
-          });
-        }
-        if (isAudioStreaming || isCapturing) {
-          perfHud.measure('capture.meter', () => {
-            drawCaptureMeter(performance.now());
-          });
-        } else if (isCapturePlayAnimating()) {
-          perfHud.measure('capture.play', () => {
-            drawCapturePlayButton(performance.now());
-          });
-        } else {
-          capturePlayPhysics.lastFrameMs = 0;
+        if (isAudioCardVisible && !isLightsExpanded) {
+          if (dualsense.controls.isHapticsEnabled) {
+            perfHud.measure('filter.draw', () => {
+              drawFilterResponse();
+            });
+          }
+          if (isAudioStreaming || isCapturing) {
+            perfHud.measure('capture.meter', () => {
+              drawCaptureMeter(nowMs);
+            });
+          } else if (isCapturePlayAnimating()) {
+            perfHud.measure('capture.play', () => {
+              drawCapturePlayButton(nowMs);
+            });
+          } else {
+            capturePlayPhysics.lastFrameMs = 0;
+          }
         }
         if (dualsense.isConnected) {
-          perfHud.measure('lights.draw', () => {
-            drawLightsLaneDisplay(performance.now());
-          });
+          if (isAudioCardVisible) {
+            perfHud.measure('lights.draw', () => {
+              drawLightsLaneDisplay(nowMs);
+            });
+          } else {
+            lightsLaneState.lastFrameMs = nowMs;
+          }
         }
       });
     } catch (err) {
@@ -4314,6 +5677,7 @@ function initWaterfallAndPitch() {
     dataArray,
     sampleRate: SAMPLE_RATE,
   });
+  waterfallVisualizer.setColormap(getActiveColormapStops());
 
   if (pianoCanvas) {
     let isPianoPointerDown = false;
@@ -4760,6 +6124,77 @@ function initWaterfallAndPitch() {
   if (toggleNotesCb) toggleNotesCb.addEventListener('change', syncNoteDetectors);
   if (noteModeSelect) noteModeSelect.addEventListener('change', syncNoteDetectors);
   if (toggleF0Cb) toggleF0Cb.addEventListener('change', syncF0Detectors);
+
+  // --- MIR Analysis Worker (Speech, Vocals, Chords, Instruments) ---
+  mirWorker = new Worker(new URL('./mir-worker.js', import.meta.url), { type: 'module' });
+  attachWorkerErrorHandlers(mirWorker, 'MIR', () => { mirWorkerPending = 0; });
+  mirWorker.onmessage = (e) => {
+    const msg = e.data;
+    if (!msg) return;
+    if (msg.type === 'audio-ack') {
+      mirWorkerPending = Math.max(0, mirWorkerPending - 1);
+      return;
+    }
+    if (msg.type === 'mir-status' && msg.status) {
+      if (msg.status.silero) mirStatus.silero = msg.status.silero;
+      if (msg.status.yamnet) mirStatus.yamnet = msg.status.yamnet;
+      if (msg.status.firered) mirStatus.firered = msg.status.firered;
+      updateMirBadges();
+      return;
+    }
+    if (msg.type === 'mir-frame' && msg.data) {
+      if (!isMasterGraphActive) return;
+      perfHud.measure('mir.frame', () => {
+        const d = msg.data;
+        mirVizState.latestFrame = d;
+        if (d.speech) pushMirHistory(mirVizState.speechHist, d.speech.prob || 0);
+        if (d.vocals) pushMirHistory(mirVizState.vocalsHist, d.vocals.prob || 0);
+        if (d.events) updateMirEventsSlots(d.events.top, performance.now());
+        updateMirBadges();
+        drawAllMirCanvases();
+      });
+    }
+  };
+
+  mirWorker.postMessage({
+    action: 'init',
+    sampleRate: SAMPLE_RATE,
+    config: getMirConfig(),
+    modelUrls: {
+      sileroVad: new URL('./model/silero_vad.onnx', window.location.href).href,
+      yamnet: new URL('./model/yamnet.onnx', window.location.href).href,
+      yamnetCsv: new URL('./model/yamnet_class_map.csv', window.location.href).href,
+      fireredAed: new URL('./model/fireredvad_aed.onnx', window.location.href).href,
+      fireredCmvn: new URL('./model/fireredvad_cmvn.ark', window.location.href).href,
+    },
+  });
+
+  const syncMirConfig = () => {
+    const cfg = getMirConfig();
+    if (mirWorker) {
+      mirWorker.postMessage({ action: 'set-config', config: cfg });
+    }
+    if (!cfg.speechEnabled) mirVizState.speechHist.fill(0);
+    if (!cfg.vocalsEnabled) mirVizState.vocalsHist.fill(0);
+    if (!cfg.eventsEnabled || mirVizState.eventsLastMode !== cfg.eventsMode) {
+      resetMirEventsSlots();
+      mirVizState.eventsLastMode = cfg.eventsMode;
+    }
+    updateMirBadges();
+    drawAllMirCanvases();
+    saveSettings();
+  };
+
+  for (const el of [
+    toggleSpeechCb, speechModeSelect,
+    toggleVocalsCb, vocalsModeSelect,
+    toggleChordsCb, chordsModeSelect,
+    toggleEventsCb, eventsModeSelect,
+  ]) {
+    if (el) el.addEventListener('change', syncMirConfig);
+  }
+  updateMirBadges();
+  drawAllMirCanvases();
 }
 
 // --- System Audio Capture ---
@@ -4938,10 +6373,18 @@ function notifyBackgroundConnection(connected, productName) {
   }
 }
 
-window.addEventListener('focus', closeActiveNotification);
+window.addEventListener('focus', () => {
+  closeActiveNotification();
+  if (!dualsense.isConnected && !dualsense._manuallyDisconnected) {
+    dualsense.autoConnect(null, { retryOnFail: true });
+  }
+});
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && document.hasFocus()) {
-    closeActiveNotification();
+  if (document.visibilityState === 'visible') {
+    if (document.hasFocus()) closeActiveNotification();
+    if (!dualsense.isConnected && !dualsense._manuallyDisconnected) {
+      dualsense.autoConnect(null, { retryOnFail: true });
+    }
   }
 });
 
@@ -4977,13 +6420,20 @@ dualsense.addEventListener('connect', async (e) => {
     startVisualizerLoop();
   }
   if (demoControls.isLightsEnabled) {
-    applyDualSenseLights(lastEnergySample);
+    lastSentLights = null;
+    applyDualSenseLights(lastEnergySample, { forceSend: true, immediateIdle: true });
   }
   notifyBackgroundConnection(true, e.detail?.productName);
 });
 
 dualsense.addEventListener('disconnect', (e) => {
   const isManual = Boolean(e.detail?.manual);
+  stopIdleLightsPulse();
+  lastSentLights = null;
+  if (beatBlinkOffTimer !== null) {
+    clearTimeout(beatBlinkOffTimer);
+    beatBlinkOffTimer = null;
+  }
   isCreateHeld = false;
   captureBallPhysics.lastFeedMs = 0;
   captureBallPhysics.lastStickMs = 0;
@@ -5085,7 +6535,11 @@ document.addEventListener('visibilitychange', () => {
 
 dualsense.addEventListener('power', (e) => {
   const { percent, charging, full, error, lowBattery } = e.detail;
+  const prevLowBattery = isLowBattery;
   isLowBattery = lowBattery;
+  if (prevLowBattery !== isLowBattery && demoControls.isLightsEnabled && dualsense.isConnected) {
+    applyDualSenseLights(lastEnergySample);
+  }
 
   const clampedPct = Math.max(0, Math.min(100, Math.round(percent || 0)));
   const displayPct = full ? 100 : clampedPct;
@@ -5926,9 +7380,93 @@ function redrawAllTriControls() {
   drawAudioTargetMosaic();
   drawTriSlider(volumeSlider);
   drawTriSlider(hapticAmpSlider);
+  updateLightsExpandOverlaySvg();
+  drawAllMirCanvases();
   if (!isAudioStreaming && !isCapturing) {
     drawCapturePlayButton(performance.now());
   }
+}
+
+let isLightsExpanded = false;
+
+function updateLightsExpandOverlaySvg() {
+  if (!lightsLaneExpandBtn || !lightsExpandOverlaySvg) return;
+  const w = lightsLaneExpandBtn.clientWidth;
+  const h = lightsLaneExpandBtn.clientHeight;
+  if (w <= 0 || h <= 0) return;
+
+  lightsExpandOverlaySvg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  const minDim = Math.min(w, h);
+  const side = Math.max(14, Math.min(34, minDim * 0.28));
+  const R = side / Math.sqrt(3);
+  const margin = Math.max(7, Math.min(18, minDim * 0.12));
+  const travel = Math.max(7, Math.min(20, minDim * 0.16));
+  const restMargin = isLightsExpanded ? margin + travel * 0.55 : margin;
+
+  const corners = [
+    { sel: '.lights-corner-tri--tl', cornerX: 0, cornerY: 0, sx: -1, sy: -1 },
+    { sel: '.lights-corner-tri--tr', cornerX: w, cornerY: 0, sx: 1, sy: -1 },
+    { sel: '.lights-corner-tri--bl', cornerX: 0, cornerY: h, sx: -1, sy: 1 },
+    { sel: '.lights-corner-tri--br', cornerX: w, cornerY: h, sx: 1, sy: 1 },
+  ];
+
+  const invSqrt2 = Math.SQRT1_2;
+  const twoPiThird = (Math.PI * 2) / 3;
+
+  for (const c of corners) {
+    const g = lightsExpandOverlaySvg.querySelector(c.sel);
+    const poly = g ? g.querySelector('polygon') : null;
+    if (!g || !poly) continue;
+
+    const ux = c.sx * invSqrt2;
+    const uy = c.sy * invSqrt2;
+    const tipX = c.cornerX - c.sx * restMargin;
+    const tipY = c.cornerY - c.sy * restMargin;
+    const cx = tipX - R * ux;
+    const cy = tipY - R * uy;
+
+    const dirAngle = Math.atan2(uy, ux) + (isLightsExpanded ? Math.PI : 0);
+    const pts = [];
+    for (let k = 0; k < 3; k++) {
+      const a = dirAngle + k * twoPiThird;
+      pts.push(`${(cx + R * Math.cos(a)).toFixed(2)},${(cy + R * Math.sin(a)).toFixed(2)}`);
+    }
+    poly.setAttribute('points', pts.join(' '));
+
+    const startSign = isLightsExpanded ? 1 : -1;
+    const dx = startSign * ux * travel;
+    const dy = startSign * uy * travel;
+    g.style.setProperty('--tri-dx', `${dx.toFixed(2)}px`);
+    g.style.setProperty('--tri-dy', `${dy.toFixed(2)}px`);
+  }
+}
+
+function setLightsExpanded(expanded) {
+  const next = Boolean(expanded);
+  if (next === isLightsExpanded || !audioCard) return;
+  if (next) {
+    const measuredH = audioCard.offsetHeight;
+    if (measuredH > 0) {
+      const clampedH = Math.max(240, Math.min(440, measuredH));
+      audioCard.style.setProperty('--lights-expanded-h', `${clampedH}px`);
+    }
+  }
+  isLightsExpanded = next;
+  audioCard.classList.toggle('is-lights-expanded', isLightsExpanded);
+  if (lightsLaneExpandBtn) {
+    lightsLaneExpandBtn.setAttribute('aria-pressed', String(isLightsExpanded));
+    lightsLaneExpandBtn.setAttribute(
+      'aria-label',
+      isLightsExpanded ? 'Shrink lights display' : 'Expand lights display'
+    );
+  }
+  haptics.trigger(isLightsExpanded ? 'toggleOn' : 'toggleOff');
+  updateLightsExpandOverlaySvg();
+  if (lightsLaneCanvas) canvasCssSizeCache.delete(lightsLaneCanvas);
+  if (dualsense.isConnected) {
+    drawLightsLaneDisplay(performance.now());
+  }
+  syncScrollSpectrumHeight();
 }
 
 function initTriControlObservers() {
@@ -5959,6 +7497,9 @@ function initTriControlObservers() {
     if (volumeSliderCanvas) ro.observe(volumeSliderCanvas);
     if (hapticAmpSliderCanvas) ro.observe(hapticAmpSliderCanvas);
     if (captureMeterCanvas) ro.observe(captureMeterCanvas);
+    if (lightsLaneExpandBtn) ro.observe(lightsLaneExpandBtn);
+    if (mirSpeechCanvas) ro.observe(mirSpeechCanvas);
+    if (mirEventsCanvas) ro.observe(mirEventsCanvas);
   }
   window.addEventListener('resize', redrawAllTriControls);
 }
@@ -6001,17 +7542,44 @@ dualsense.addEventListener('metrics', (e) => {
     });
 
     if (demoControls.isLightsEnabled) {
-      if (energy.length > 0) {
-        lastEnergySample = energy[energy.length - 1];
-        applyDualSenseLights(lastEnergySample);
-      } else if (deltas.length > 0 && deltas[deltas.length - 1] === null) {
-        // Worker entered silent idle mode: clear stale energy & any lingering beat blink
-        if (lastEnergySample !== 0 || lastBeatBlinkMs > 0 || lastDownbeatBlinkMs > 0) {
+      const enteredSilentIdle = deltas.length > 0 && deltas[deltas.length - 1] === null;
+      if (enteredSilentIdle) {
+        // Worker is in silent idle mode: clear stale energy & beat blinks and ensure idle pulse is running
+        if (
+          lastEnergySample !== 0 ||
+          lastBeatBlinkMs > 0 ||
+          lastDownbeatBlinkMs > 0 ||
+          idleLightsPulseState.timerId === null
+        ) {
           lastEnergySample = 0;
           lastBeatBlinkMs = 0;
           lastDownbeatBlinkMs = 0;
           applyDualSenseLights(0);
         }
+      } else if (energy.length > 0) {
+        lastEnergySample = energy[energy.length - 1];
+        if (lastEnergySample > 0.15) {
+          lastActiveEnergyMs = performance.now();
+        }
+        applyDualSenseLights(lastEnergySample);
+      } else if (
+        lastEnergySample > 0 &&
+        performance.now() - lastActiveEnergyMs > 350
+      ) {
+        // Safeguard: clear stale energy if audio frames stopped without a null delta marker
+        lastEnergySample = 0;
+        lastBeatBlinkMs = 0;
+        lastDownbeatBlinkMs = 0;
+        applyDualSenseLights(0);
+      } else if (
+        dualsense.isConnected &&
+        idleLightsPulseState.timerId === null &&
+        lastEnergySample <= 0.15 &&
+        !isLowBattery &&
+        (dualsense.controls.isSoundEnabled || dualsense.controls.isHapticsEnabled)
+      ) {
+        // Self-heal idle pulse if controller is connected and silent with no other LED activity
+        applyDualSenseLights(lastEnergySample);
       }
     }
   });
@@ -6025,6 +7593,7 @@ perfHud.setHooks({
     swiftF0: swiftF0WorkerPending,
     jitMpe: jitMpeWorkerPending,
     beat: beatWorkerPending,
+    mir: mirWorkerPending,
   }),
 });
 
@@ -6216,6 +7785,8 @@ toggleLightsBtn.addEventListener("click", () => {
   dualsense.setLightsEnabled(demoControls.isLightsEnabled);
   if (lightsTile) lightsTile.classList.toggle('is-enabled', demoControls.isLightsEnabled);
   if (!demoControls.isLightsEnabled) {
+    stopIdleLightsPulse();
+    lastSentLights = null;
     if (beatBlinkOffTimer !== null) {
       clearTimeout(beatBlinkOffTimer);
       beatBlinkOffTimer = null;
@@ -6226,12 +7797,19 @@ toggleLightsBtn.addEventListener("click", () => {
       orientationVisualizer.updateLights(offLights);
     }
   } else if (dualsense.isConnected) {
-    applyDualSenseLights(lastEnergySample);
+    lastSentLights = null;
+    applyDualSenseLights(lastEnergySample, { forceSend: true, immediateIdle: true });
   }
   toggleLightsBtn.setAttribute('aria-pressed', String(demoControls.isLightsEnabled));
   saveSettings();
   log(`Lights ${demoControls.isLightsEnabled ? 'on' : 'off'}`);
 });
+
+if (lightsLaneExpandBtn) {
+  lightsLaneExpandBtn.addEventListener("click", () => {
+    setLightsExpanded(!isLightsExpanded);
+  });
+}
 
 function syncRangeSliderFill(input) {
   if (!(input instanceof HTMLInputElement)) return;
@@ -6248,6 +7826,9 @@ hapticAmpSlider.addEventListener("input", (e) => {
   if (!dualsense.controls.isHapticsEnabled) {
     savedMuteState = null;
     setHapticsOutputEnabled(true);
+    if (demoControls.isLightsEnabled && dualsense.isConnected) {
+      applyDualSenseLights(lastEnergySample);
+    }
   }
   hapticAmpVal.textContent = e.target.value;
   dualsense.setHapticGain(parseInt(e.target.value, 10));
@@ -6392,6 +7973,9 @@ volumeSlider.addEventListener("input", (e) => {
   if (!dualsense.controls.isSoundEnabled) {
     savedMuteState = null;
     setSoundOutputEnabled(true);
+    if (demoControls.isLightsEnabled && dualsense.isConnected) {
+      applyDualSenseLights(lastEnergySample);
+    }
   } else {
     dualsense.setVolume(val);
   }
@@ -6467,7 +8051,16 @@ function saveSettings() {
       noteMode: noteModeSelect ? noteModeSelect.value : 'jit-mpe',
       showF0: toggleF0Cb ? Boolean(toggleF0Cb.checked) : true,
       f0Mode: activeF0Mode,
+      showSpeech: toggleSpeechCb ? Boolean(toggleSpeechCb.checked) : true,
+      speechMode: speechModeSelect ? speechModeSelect.value : 'firered-speech',
+      showVocals: toggleVocalsCb ? Boolean(toggleVocalsCb.checked) : true,
+      vocalsMode: vocalsModeSelect ? vocalsModeSelect.value : 'firered-vocals',
+      showChords: toggleChordsCb ? Boolean(toggleChordsCb.checked) : true,
+      chordsMode: chordsModeSelect ? chordsModeSelect.value : 'chroma-hmm',
+      showEvents: toggleEventsCb ? Boolean(toggleEventsCb.checked) : true,
+      eventsMode: eventsModeSelect ? eventsModeSelect.value : 'yamnet-all',
       perfHudEnabled: Boolean(perfHud.enabled),
+      colormapIndex: selectedColormapIndex !== null ? selectedColormapIndex : defaultColormapIndex,
       ocarinaButtonMap: { ...ocarinaButtonMap },
     };
     localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(payload));
@@ -6553,8 +8146,39 @@ async function loadAndApplySettings() {
         if (f0ModeSelect) f0ModeSelect.value = saved.f0Mode;
       }
     }
+    if (typeof saved.showSpeech === 'boolean' && toggleSpeechCb) {
+      toggleSpeechCb.checked = saved.showSpeech;
+    }
+    if (hasSelectOption(speechModeSelect, saved.speechMode)) {
+      speechModeSelect.value = saved.speechMode;
+    }
+    if (typeof saved.showVocals === 'boolean' && toggleVocalsCb) {
+      toggleVocalsCb.checked = saved.showVocals;
+    }
+    if (hasSelectOption(vocalsModeSelect, saved.vocalsMode)) {
+      vocalsModeSelect.value = saved.vocalsMode;
+    }
+    if (typeof saved.showChords === 'boolean' && toggleChordsCb) {
+      toggleChordsCb.checked = saved.showChords;
+    }
+    if (hasSelectOption(chordsModeSelect, saved.chordsMode)) {
+      chordsModeSelect.value = saved.chordsMode;
+    }
+    if (typeof saved.showEvents === 'boolean' && toggleEventsCb) {
+      toggleEventsCb.checked = saved.showEvents;
+    }
+    if (hasSelectOption(eventsModeSelect, saved.eventsMode)) {
+      eventsModeSelect.value = saved.eventsMode;
+    }
     if (typeof saved.perfHudEnabled === 'boolean') {
       perfHud.setEnabled(saved.perfHudEnabled);
+    }
+    if (typeof saved.colormapIndex === 'number' && Number.isInteger(saved.colormapIndex)) {
+      const layout = ensureBrandLogoLayout();
+      if (layout && saved.colormapIndex >= 0 && saved.colormapIndex < layout.tris.length) {
+        selectedColormapIndex = saved.colormapIndex;
+        syncActiveColormap({ redrawLogo: true });
+      }
     }
     if (saved.ocarinaButtonMap && typeof saved.ocarinaButtonMap === 'object') {
       for (const btnKey of Object.keys(OOT_3D_OCARINA_BUTTONS)) {
@@ -6570,11 +8194,13 @@ async function loadAndApplySettings() {
 }
 
 async function init() {
+  initBrandLogoColormapPicker();
   drawBrandLogo();
   initBatteryTriCells();
   initTriControlObservers();
   initNotificationsState();
   await loadAndApplySettings();
+  syncActiveColormap({ redrawLogo: true });
   syncRangeSliderFill(volumeSlider);
   syncRangeSliderFill(hapticAmpSlider);
   drawAudioTargetMosaic();
