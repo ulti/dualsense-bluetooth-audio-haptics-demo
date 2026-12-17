@@ -186,6 +186,10 @@ export class WaterfallVisualizer {
     // Interactive piano axis state
     this.hoveredPianoMidi = null;
     this.pressedPianoMidi = null;
+    /** @type {Set<number>} */
+    this.extraPressedPianoMidis = new Set();
+    /** @type {Map<number, { symbol: string, color?: string }> | null} */
+    this.pianoButtonGuide = null;
 
     if (this.pianoCanvas) {
       this.renderPianoAxis();
@@ -354,7 +358,7 @@ export class WaterfallVisualizer {
   }
 
   /**
-   * Update the actively pressed piano key highlight.
+   * Update the actively pressed piano key highlight (pointer/mouse).
    * @param {number | null} midi
    */
   setPressedPianoMidi(midi) {
@@ -364,10 +368,109 @@ export class WaterfallVisualizer {
     this.renderPianoAxis();
   }
 
+  /**
+   * Update additional simultaneously pressed piano keys (e.g. controller chords).
+   * @param {Iterable<number> | null} midis
+   */
+  setExtraPressedPianoMidis(midis) {
+    const next = new Set();
+    if (midis) {
+      for (const m of midis) {
+        if (typeof m === 'number') next.add(m);
+      }
+    }
+    if (next.size === this.extraPressedPianoMidis.size) {
+      let same = true;
+      for (const m of next) {
+        if (!this.extraPressedPianoMidis.has(m)) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return;
+    }
+    this.extraPressedPianoMidis = next;
+    this.renderPianoAxis();
+  }
+
+  /**
+   * Set or clear controller button symbols displayed on piano keys instead of C-octave labels.
+   * @param {Map<number, { symbol: string, color?: string }> | null} guideMap
+   */
+  setPianoButtonGuide(guideMap) {
+    this.pianoButtonGuide = guideMap && guideMap.size > 0 ? guideMap : null;
+    this.renderPianoAxis();
+  }
+
+  _drawPianoButtonSymbol(ctx, symbol, cx, cy, size, color) {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    const r = size;
+    if (symbol === 'dpadDown') {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy + r * 0.95);
+      ctx.lineTo(cx - r * 0.92, cy - r * 0.65);
+      ctx.lineTo(cx + r * 0.92, cy - r * 0.65);
+      ctx.closePath();
+      ctx.fill();
+    } else if (symbol === 'dpadUp') {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - r * 0.95);
+      ctx.lineTo(cx - r * 0.92, cy + r * 0.65);
+      ctx.lineTo(cx + r * 0.92, cy + r * 0.65);
+      ctx.closePath();
+      ctx.fill();
+    } else if (symbol === 'dpadLeft') {
+      ctx.beginPath();
+      ctx.moveTo(cx - r * 0.95, cy);
+      ctx.lineTo(cx + r * 0.65, cy - r * 0.92);
+      ctx.lineTo(cx + r * 0.65, cy + r * 0.92);
+      ctx.closePath();
+      ctx.fill();
+    } else if (symbol === 'dpadRight') {
+      ctx.beginPath();
+      ctx.moveTo(cx + r * 0.95, cy);
+      ctx.lineTo(cx - r * 0.65, cy - r * 0.92);
+      ctx.lineTo(cx - r * 0.65, cy + r * 0.92);
+      ctx.closePath();
+      ctx.fill();
+    } else if (symbol === 'square') {
+      ctx.lineWidth = Math.max(1.25, r * 0.34);
+      const s = r * 1.48;
+      ctx.strokeRect(cx - s * 0.5, cy - s * 0.5, s, s);
+    } else if (symbol === 'cross') {
+      ctx.lineWidth = Math.max(1.3, r * 0.36);
+      const d = r * 0.72;
+      ctx.beginPath();
+      ctx.moveTo(cx - d, cy - d);
+      ctx.lineTo(cx + d, cy + d);
+      ctx.moveTo(cx + d, cy - d);
+      ctx.lineTo(cx - d, cy + d);
+      ctx.stroke();
+    } else if (symbol === 'circle') {
+      ctx.lineWidth = Math.max(1.25, r * 0.34);
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.82, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (symbol === 'triangle') {
+      ctx.lineWidth = Math.max(1.25, r * 0.34);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - r * 0.86);
+      ctx.lineTo(cx + r * 0.86, cy + r * 0.68);
+      ctx.lineTo(cx - r * 0.86, cy + r * 0.68);
+      ctx.closePath();
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   setColormap(stops) {
     activeCycleLuts = buildColormapLuts(stops);
     this._pitchPulseSheet = null;
-    if (this.pressedPianoMidi !== null) {
+    if (this.pressedPianoMidi !== null || this.extraPressedPianoMidis.size > 0) {
       this.renderPianoAxis();
     }
   }
@@ -376,7 +479,7 @@ export class WaterfallVisualizer {
     const next = ((phase % 1) + 1) % 1;
     if (next === this.colorScrollPhase) return;
     this.colorScrollPhase = next;
-    if (this.pressedPianoMidi !== null) {
+    if (this.pressedPianoMidi !== null || this.extraPressedPianoMidis.size > 0) {
       this.renderPianoAxis();
     }
   }
@@ -419,17 +522,22 @@ export class WaterfallVisualizer {
     ctx.lineTo(width, 0.5);
     ctx.stroke();
 
-    // White key highlights, divider ticks & C octave labels
+    // White key highlights, divider ticks & C octave labels (or controller button guide)
+    const guide = this.pianoButtonGuide;
     for (let i = 0; i < whiteKeys.length; i++) {
       const { midi: m, x0, x1, hasBlackOnLeft } = whiteKeys[i];
-      const isPressed = m === this.pressedPianoMidi;
+      const isPressed = m === this.pressedPianoMidi || this.extraPressedPianoMidis.has(m);
       const keyRgb = isPressed ? sampleDullSharkRgb((x0 + x1) * 0.5) : null;
+      const guideEntry = guide ? guide.get(m) : null;
 
       if (isPressed && keyRgb) {
         ctx.fillStyle = `rgba(${keyRgb[0]}, ${keyRgb[1]}, ${keyRgb[2]}, 0.42)`;
         ctx.fillRect(x0, 1, Math.max(1, x1 - x0), height - 1);
       } else if (m === this.hoveredPianoMidi) {
         ctx.fillStyle = 'rgba(148, 163, 184, 0.16)';
+        ctx.fillRect(x0, 1, Math.max(1, x1 - x0), height - 1);
+      } else if (guideEntry) {
+        ctx.fillStyle = 'rgba(226, 232, 240, 0.08)';
         ctx.fillRect(x0, 1, Math.max(1, x1 - x0), height - 1);
       }
 
@@ -448,7 +556,15 @@ export class WaterfallVisualizer {
         ctx.stroke();
       }
 
-      if (m % 12 === 0) {
+      if (guide) {
+        if (guideEntry) {
+          const cx = (x0 + x1) * 0.5;
+          const cy = bh + (height - bh) * 0.52;
+          const size = Math.max(3.0, Math.min(4.7, (x1 - x0) * 0.24, (height - bh) * 0.30));
+          const symColor = isPressed ? 'rgba(255, 255, 255, 0.99)' : (guideEntry.color || 'rgba(226, 232, 240, 0.92)');
+          this._drawPianoButtonSymbol(ctx, guideEntry.symbol, cx, cy, size, symColor);
+        }
+      } else if (m % 12 === 0) {
         const octave = Math.floor(m / 12) - 1;
         ctx.fillStyle = isPressed && keyRgb
           ? `rgba(${Math.round(keyRgb[0] + (255 - keyRgb[0]) * 0.55)}, ${Math.round(keyRgb[1] + (255 - keyRgb[1]) * 0.55)}, ${Math.round(keyRgb[2] + (255 - keyRgb[2]) * 0.55)}, 0.98)`
@@ -462,9 +578,10 @@ export class WaterfallVisualizer {
 
     // Black keys centered at exact semitone log-frequency positions
     for (const { midi: m, bx, w } of blackKeys) {
-      const isPressed = m === this.pressedPianoMidi;
+      const isPressed = m === this.pressedPianoMidi || this.extraPressedPianoMidis.has(m);
       const isHovered = m === this.hoveredPianoMidi;
       const keyRgb = isPressed ? sampleDullSharkRgb(bx + w * 0.5) : null;
+      const guideEntry = guide ? guide.get(m) : null;
 
       // Mask any adjacent white-key highlight underneath the black key
       ctx.fillStyle = '#0f111a';
@@ -476,19 +593,32 @@ export class WaterfallVisualizer {
       } else if (isHovered) {
         ctx.fillStyle = 'rgba(148, 163, 184, 0.32)';
         ctx.fillRect(bx, 0, w, bh);
+      } else if (guideEntry) {
+        ctx.fillStyle = 'rgba(226, 232, 240, 0.14)';
+        ctx.fillRect(bx, 0, w, bh);
       }
 
       ctx.strokeStyle = isPressed && keyRgb
         ? `rgba(${Math.round(keyRgb[0] + (255 - keyRgb[0]) * 0.42)}, ${Math.round(keyRgb[1] + (255 - keyRgb[1]) * 0.42)}, ${Math.round(keyRgb[2] + (255 - keyRgb[2]) * 0.42)}, 0.96)`
         : isHovered
           ? 'rgba(226, 232, 240, 0.7)'
-          : 'rgba(148, 163, 184, 0.42)';
+          : guideEntry
+            ? 'rgba(226, 232, 240, 0.62)'
+            : 'rgba(148, 163, 184, 0.42)';
       ctx.beginPath();
       ctx.moveTo(bx, 0);
       ctx.lineTo(bx, bh);
       ctx.lineTo(bx + w, bh);
       ctx.lineTo(bx + w, 0);
       ctx.stroke();
+
+      if (guideEntry) {
+        const cx = bx + w * 0.5;
+        const cy = bh * 0.5;
+        const size = Math.max(2.5, Math.min(3.8, w * 0.31, bh * 0.27));
+        const symColor = isPressed ? 'rgba(255, 255, 255, 0.99)' : (guideEntry.color || 'rgba(226, 232, 240, 0.95)');
+        this._drawPianoButtonSymbol(ctx, guideEntry.symbol, cx, cy, size, symColor);
+      }
     }
 
     ctx.restore();
@@ -1186,9 +1316,9 @@ export class WaterfallVisualizer {
     const ctx = this.ctx;
     if (!ctx) return;
 
-    // 1. Background clear (only needed if spectrogram isn't ready to cover the canvas)
+    // 1. Background clear (always needed when spectrum waterfall is hidden or not yet ready)
     const hasSpectroData = Boolean(this.analyserNode && this.dataArray && this.spectroCtx);
-    if (!hasSpectroData) {
+    if (!hasSpectroData || !this.showFft) {
       ctx.fillStyle = 'rgb(15, 18, 30)';
       ctx.fillRect(0, 0, width, height);
     }
@@ -1304,8 +1434,8 @@ export class WaterfallVisualizer {
           this.spectroWriteRow = (this.spectroWriteRow + shift) % spectroH;
         }
 
-        // Blit only the visible bottom `height` rows (most recent `this.timeWindow` seconds)
-        if (this.spectroCanvas.width >= width && this.spectroCanvas.height >= height) {
+        // Blit only the visible bottom `height` rows when Spectrum display is enabled
+        if (this.showFft && this.spectroCanvas.width >= width && this.spectroCanvas.height >= height) {
           this._blitSpectroVisible(ctx, width, height, width, height);
         }
       }
@@ -1567,9 +1697,15 @@ export class WaterfallVisualizer {
       }
 
       if (hasOverlayContent) {
-        // 2a. Crisp multiplicative highlight directly over the grayscale spectrogram
+        // 2a. Composite detected Notes & Frequency over the spectrogram ('overlay' when Spectrum
+        //     waterfall is visible; 'screen' over the dark backdrop when Spectrum is toggled off)
         ctx.save();
-        ctx.globalCompositeOperation = 'overlay';
+        if (this.showFft) {
+          ctx.globalCompositeOperation = 'overlay';
+        } else {
+          ctx.globalCompositeOperation = 'screen';
+          ctx.globalAlpha = 0.86;
+        }
         ctx.drawImage(this.overlayCanvas, 0, 0);
         ctx.restore();
 

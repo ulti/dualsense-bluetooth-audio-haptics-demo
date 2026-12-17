@@ -21,23 +21,32 @@ import {
   STATE_REPORT_ID,
   SINGLE_AUDIO_REPORT_ID,
   AUDIO_REPORT_ID,
+  USB_INPUT_REPORT_ID,
+  USB_OUTPUT_REPORT_ID,
+  USB_OUTPUT_PAYLOAD_MIN_LENGTH,
+  PAIRING_INFO_REPORT_ID,
   FRAMES_PER_OPUS_PACKET,
   SAMPLES_PER_OPUS_PACKET,
   SINGLE_REPORT_LENGTH,
   FULL_REPORT_LENGTH,
   STATE_REPORT_LENGTH,
   AUDIO_INTERVAL_MS,
-  isDualSenseBluetooth,
+  getDualSenseTransport,
+  isDualSenseDevice,
+  getUsbOutputReportPayloadLength,
   fillSonyCrc,
   parseCalibrationReport,
+  parseMacAddressReport,
   parseInputReport,
   writeStatePayload,
   writeStateReport,
+  writeUsbStatePayload,
   writeAudioReport,
 } from "./dualsense-protocol.js";
 
 const stateReportBuffer = new Uint8Array(STATE_REPORT_LENGTH);
 const stateReportPayload = stateReportBuffer.subarray(1);
+let usbStatePayload = new Uint8Array(USB_OUTPUT_PAYLOAD_MIN_LENGTH);
 const resampleOutputBuffer = new Float32Array(SAMPLES_PER_OPUS_PACKET * 2);
 const frameA = resampleOutputBuffer.subarray(0, SAMPLES_PER_OPUS_PACKET);
 const frameB = resampleOutputBuffer.subarray(SAMPLES_PER_OPUS_PACKET, SAMPLES_PER_OPUS_PACKET * 2);
@@ -90,6 +99,8 @@ let encoder = null;
 let encoderReady = false;
 let audioPort = null;
 let hidDevice = null;
+/** @type {'bluetooth' | 'usb' | null} */
+let hidTransport = null;
 let initHidGeneration = 0;
 let hidLifecycleQueue = Promise.resolve();
 let imuCalibration = null;
@@ -372,16 +383,19 @@ function maybePostHeartbeat(now = Date.now()) {
   }
 }
 
-function getCurrentStateOptions() {
+function getCurrentStateOptions(transport = hidTransport || 'bluetooth', { lightbarReset = false } = {}) {
   const lights = controls.isLightsEnabled
     ? (controls.lights || { rgb: [0, 0, 0], playerLights: [0, 0, 0, 0, 0], muteLight: 0 })
     : { rgb: [0, 0, 0], playerLights: [0, 0, 0, 0, 0], muteLight: 0 };
   return {
     volume: controls.currentVolume,
+    isSoundEnabled: controls.isSoundEnabled,
     target: controls.currentTarget,
+    transport,
     rgb: lights.rgb,
     playerLights: lights.playerLights,
     muteLight: lights.muteLight,
+    lightbarReset,
   };
 }
 
@@ -403,12 +417,27 @@ function withTimeout(promise, ms, fallbackValue = null) {
   });
 }
 
-async function sendStateReportDirect(device = hidDevice) {
+async function sendStateReportDirect(device = hidDevice, transport = hidTransport, { lightbarReset = false } = {}) {
   if (!device || !device.opened) return false;
-  writeStateReport(stateReportBuffer, getNextSequenceByte(), getCurrentStateOptions());
+  const effectiveTransport = transport || getDualSenseTransport(device) || 'bluetooth';
+  let reportId;
+  let payload;
+  if (effectiveTransport === 'usb') {
+    const neededLen = getUsbOutputReportPayloadLength(device);
+    if (usbStatePayload.length !== neededLen) {
+      usbStatePayload = new Uint8Array(neededLen);
+    }
+    writeUsbStatePayload(usbStatePayload, getCurrentStateOptions('usb', { lightbarReset }));
+    reportId = USB_OUTPUT_REPORT_ID;
+    payload = usbStatePayload;
+  } else {
+    writeStateReport(stateReportBuffer, getNextSequenceByte(), getCurrentStateOptions('bluetooth', { lightbarReset }));
+    reportId = STATE_REPORT_ID;
+    payload = stateReportPayload;
+  }
   try {
     const res = await withTimeout(
-      device.sendReport(STATE_REPORT_ID, stateReportPayload).then(() => true),
+      device.sendReport(reportId, payload).then(() => true),
       1500,
       false
     );
@@ -432,8 +461,16 @@ function triggerIdleStateFlush() {
   runSerializedSend(async () => {
     try {
       while (gen === initHidGeneration && stateReportDirty && !isAudioLoopRunning && hidDevice && hidDevice.opened) {
+        if (hidTransport === 'usb' && lastStateReportTimestamp > 0) {
+          const minGap = Math.max(8, controls.currentLightsInterval || 0);
+          const elapsed = Date.now() - lastStateReportTimestamp;
+          if (elapsed < minGap) {
+            await new Promise((r) => setTimeout(r, minGap - elapsed));
+            if (gen !== initHidGeneration || !hidDevice || !hidDevice.opened) break;
+          }
+        }
         stateReportDirty = false;
-        const ok = await sendStateReportDirect(hidDevice);
+        const ok = await sendStateReportDirect(hidDevice, hidTransport);
         if (!ok) break;
       }
     } finally {
@@ -511,13 +548,14 @@ async function sendAudioReportTick(gen) {
 }
 
 function onInputReport(event) {
-  if (!encoderReady) return;
+  if (!encoderReady && hidTransport !== 'usb') return;
 
   const { reportId, data } = event;
-  if (reportId !== INPUT_REPORT_ID) return;
+  const expectedReportId = hidTransport === 'usb' ? USB_INPUT_REPORT_ID : INPUT_REPORT_ID;
+  if (reportId !== expectedReportId) return;
 
   ++metrics.inputsReceived;
-  const parsed = parseInputReport(data, imuCalibration);
+  const parsed = parseInputReport(data, imuCalibration, hidTransport || 'bluetooth');
   if (!parsed) return;
   if (motionBatch.length >= MAX_MOTION_BATCH) {
     motionBatch.shift();
@@ -618,12 +656,17 @@ self.onmessage = async (e) => {
     const gen = ++initHidGeneration;
     const requestId = e.data.requestId;
     const nextControls = e.data.controls;
-    // Detach from any hung sendReport promise belonging to a previously disconnected BT device
+    const requestedTransport = e.data.transport || null;
+    // Detach from any hung sendReport promise belonging to a previously disconnected device
     sendReportChain = Promise.resolve();
     idleStateFlushScheduled = false;
     hidLifecycleQueue = hidLifecycleQueue.then(async () => {
       let ok = false;
       let candidateDevice = null;
+      /** @type {'bluetooth' | 'usb' | null} */
+      let candidateTransport = null;
+      /** @type {{ bytes: number[], mac: string } | null} */
+      let macInfo = null;
       try {
         if (nextControls) {
           controls = { ...controls, ...nextControls };
@@ -632,29 +675,52 @@ self.onmessage = async (e) => {
         let devices = [];
         for (let attempt = 0; attempt < 6; attempt++) {
           if (gen !== initHidGeneration) break;
-          devices = (await navigator.hid.getDevices()).filter(isDualSenseBluetooth);
-          if (devices.length > 0) break;
+          devices = (await navigator.hid.getDevices()).filter(isDualSenseDevice);
+          if (requestedTransport) {
+            const matched = devices.filter((d) => getDualSenseTransport(d) === requestedTransport);
+            if (matched.length > 0) {
+              devices = matched;
+              break;
+            }
+          } else if (devices.length > 0) {
+            break;
+          }
           await new Promise((r) => setTimeout(r, 120));
         }
         if (gen === initHidGeneration && devices.length > 0) {
           const device = devices[0];
           candidateDevice = device;
+          candidateTransport = getDualSenseTransport(device);
           if (!device.opened) {
             await withTimeout(device.open(), 2500, null);
           }
-          if (gen === initHidGeneration && device.opened) {
+          if (gen === initHidGeneration && device.opened && candidateTransport) {
+            if (candidateTransport === 'usb') {
+              const payloadLen = getUsbOutputReportPayloadLength(device);
+              if (usbStatePayload.length !== payloadLen) {
+                usbStatePayload = new Uint8Array(payloadLen);
+              }
+            }
             imuCalibration = null;
             try {
               const calReport = await withTimeout(device.receiveFeatureReport(0x05), 1200, null);
               if (calReport) imuCalibration = parseCalibrationReport(calReport);
             } catch (err) {}
+            try {
+              const pairingReport = await withTimeout(device.receiveFeatureReport(PAIRING_INFO_REPORT_ID), 1200, null);
+              if (pairingReport) macInfo = parseMacAddressReport(pairingReport);
+            } catch (err) {}
 
             // Send initial state-report handshake before exposing `hidDevice` to the audio loop,
-            // so audio routing/volume/LEDs initialize cleanly before 0x39 packets arrive.
+            // so audio routing/volume/LEDs initialize cleanly before audio/haptics start.
+            // Packet 0 sends a one-shot lightbarReset (LIGHT_OUT) to cancel firmware startup animations;
+            // packets 1-2 enable normal live RGB lightbar control.
             sendReportChain = Promise.resolve();
             for (let i = 0; i < 3; i++) {
               if (gen !== initHidGeneration || !device.opened) break;
-              const sent = await runSerializedSend(() => sendStateReportDirect(device));
+              const sent = await runSerializedSend(() =>
+                sendStateReportDirect(device, candidateTransport, { lightbarReset: i === 0 })
+              );
               if (!sent) break;
               await new Promise((r) => setTimeout(r, 30));
             }
@@ -664,6 +730,7 @@ self.onmessage = async (e) => {
                 hidDevice.removeEventListener('inputreport', onInputReport);
               }
               hidDevice = device;
+              hidTransport = candidateTransport;
               hidDevice.removeEventListener('inputreport', onInputReport);
               hidDevice.addEventListener('inputreport', onInputReport);
               ok = true;
@@ -678,7 +745,14 @@ self.onmessage = async (e) => {
             await withTimeout(candidateDevice.close(), 1000, null);
           } catch (err) {}
         }
-        self.postMessage({ status: 'hid-ready', ok, requestId });
+        self.postMessage({
+          status: 'hid-ready',
+          ok,
+          transport: ok ? hidTransport : null,
+          macAddress: ok && macInfo ? macInfo.mac : null,
+          macBytes: ok && macInfo ? macInfo.bytes : null,
+          requestId,
+        });
       }
     });
     return;
@@ -689,13 +763,14 @@ self.onmessage = async (e) => {
     initHidGeneration++;
     stopAudioSendLoop({ flushState: false });
     stateReportDirty = false;
-    // Reset sendReportChain immediately so an in-flight idle LED write on the dead BT handle
+    // Reset sendReportChain immediately so an in-flight idle LED write on the dead handle
     // can never block a future reconnect's init-hid handshake.
     sendReportChain = Promise.resolve();
     idleStateFlushScheduled = false;
     hidLifecycleQueue = hidLifecycleQueue.then(async () => {
       const oldDevice = hidDevice;
       hidDevice = null;
+      hidTransport = null;
       if (oldDevice) {
         oldDevice.removeEventListener('inputreport', onInputReport);
         if (oldDevice.opened) {
@@ -732,7 +807,7 @@ self.onmessage = async (e) => {
       const { pcm, hapticPcm, frames } = event.data;
 
       try {
-        if (port !== audioPort || !encoder || !hidDevice || !hidDevice.opened) return;
+        if (port !== audioPort || hidTransport !== 'bluetooth' || !encoder || !hidDevice || !hidDevice.opened) return;
 
         const inputFrames = frames || (pcm.length / 2);
         const isSingleFrame = inputFrames <= 512;

@@ -98,7 +98,64 @@ const mirTapWorkletCode = `
 const SAMPLE_RATE = 48000;
 const log = console.log;
 
-const dualsense = new DualSenseClient();
+/**
+ * Detect host OS platform for DualSense transport recommendations:
+ * - Windows: Bluetooth recommended (Chrome on Windows ignores setSinkId() routing to USB DualSense)
+ * - macOS:   USB recommended (macOS throttles high-rate Bluetooth HID output reports)
+ * @returns {'windows' | 'macos' | 'linux' | 'other'}
+ */
+function detectHostPlatform() {
+  if (typeof navigator === 'undefined') return 'other';
+  const uaDataPlatform = /** @type {any} */ (navigator).userAgentData?.platform || '';
+  const platform = `${uaDataPlatform} ${navigator.platform || ''} ${navigator.userAgent || ''}`;
+  if (/win/i.test(platform)) return 'windows';
+  if (/mac|darwin/i.test(platform)) return 'macos';
+  if (/linux|cros/i.test(platform)) return 'linux';
+  return 'other';
+}
+
+const HOST_PLATFORM = detectHostPlatform();
+const RECOMMENDED_TRANSPORT =
+  HOST_PLATFORM === 'windows' ? 'bluetooth' :
+  HOST_PLATFORM === 'macos' ? 'usb' :
+  null;
+
+function getTransportMismatchInfo(transport) {
+  if (HOST_PLATFORM === 'windows' && transport === 'usb') {
+    return {
+      title: 'USB Mode Detected on Windows',
+      badge: 'USB · Windows',
+      desc:
+        'Chrome on Windows does not reliably route Web Audio (setSinkId) to the DualSense USB audio device, so audio and HD haptics may play on your PC speakers or cause loopback feedback. Bluetooth is recommended on Windows — it streams Opus audio and HD haptics directly over WebHID.',
+      tip:
+        'Your current permission is kept for now so the USB entry you just tried stays marked "Paired" in the browser picker. Click Choose Another Device and pick the other DualSense Wireless Controller entry (or unplug the USB cable first).',
+    };
+  }
+  if (HOST_PLATFORM === 'macos' && transport === 'bluetooth') {
+    return {
+      title: 'Bluetooth Mode Detected on macOS',
+      badge: 'Bluetooth · macOS',
+      desc:
+        'macOS throttles high-rate Bluetooth HID output reports, which causes Bluetooth audio and HD haptics to stutter or drop out. USB is recommended on macOS — it routes 4-channel audio and HD haptics cleanly over USB audio.',
+      tip:
+        'Plug your DualSense in via USB, then click Choose Another Device. Your current Bluetooth permission stays marked "Paired" in the picker so you can easily pick the other DualSense Wireless Controller entry.',
+    };
+  }
+  return null;
+}
+
+const dualsense = new DualSenseClient({ preferredTransport: RECOMMENDED_TRANSPORT });
+
+// On USB auto-connect before the first user gesture (e.g. page reload on macOS),
+// wake/initialize the setSinkId AudioContext on the first pointer or key interaction.
+function wakeUsbAudioOnGesture() {
+  if (dualsense.transport !== 'usb') return;
+  if (!dualsense.usbAudioInfo || dualsense._usbOutputContext?.state === 'suspended') {
+    dualsense.ensureUsbAudioReady({ allowPermissionPrompt: true }).catch(() => {});
+  }
+}
+window.addEventListener('pointerdown', wakeUsbAudioOnGesture, { passive: true });
+window.addEventListener('keydown', wakeUsbAudioOnGesture, { passive: true });
 
 let audioContext = null;
 function ensureAudioContext() {
@@ -139,6 +196,110 @@ const OCARINA_BUTTON_LABELS = {
 const ocarinaButtonMap = { ...OOT_3D_OCARINA_BUTTONS };
 let isCreateHeld = false;
 let activePianoMidi = null;
+
+// Daigasso! Band Brothers (Nintendo DS) performance mode:
+//   D-pad (clockwise from Down): Down=C, Left=D, Up=E, Right=F
+//   Face buttons (Y/B/A/X positions): Square=G, Cross=A, Circle=B, Triangle=High C
+//   Octave & accidentals: L1=octave down, R1=octave up (C1..C7), L2=flat (b), R2=sharp (#)
+const BAND_BROS_MIN_OCTAVE = 1; // C1..C2 (lowest full octave on 88-key piano)
+const BAND_BROS_MAX_OCTAVE = 7; // C7..C8 (highest full octave on 88-key piano)
+const BAND_BROS_DEFAULT_OCTAVE = 4; // C4..C5 (Middle C)
+const BAND_BROS_BUTTONS = [
+  { key: 'dpadDown',       offset: 0,  symbol: 'dpadDown',  color: 'rgba(226, 232, 240, 0.94)' },
+  { key: 'dpadLeft',       offset: 2,  symbol: 'dpadLeft',  color: 'rgba(226, 232, 240, 0.94)' },
+  { key: 'dpadUp',         offset: 4,  symbol: 'dpadUp',    color: 'rgba(226, 232, 240, 0.94)' },
+  { key: 'dpadRight',      offset: 5,  symbol: 'dpadRight', color: 'rgba(226, 232, 240, 0.94)' },
+  { key: 'buttonSquare',   offset: 7,  symbol: 'square',    color: 'rgba(244, 114, 182, 0.96)' },
+  { key: 'buttonCross',    offset: 9,  symbol: 'cross',     color: 'rgba(96, 165, 250, 0.96)'  },
+  { key: 'buttonCircle',   offset: 11, symbol: 'circle',    color: 'rgba(248, 113, 113, 0.96)' },
+  { key: 'buttonTriangle', offset: 12, symbol: 'triangle',  color: 'rgba(52, 211, 153, 0.96)'  },
+];
+const BAND_BROS_BUTTON_BY_KEY = Object.fromEntries(BAND_BROS_BUTTONS.map((b) => [b.key, b]));
+let isBandBrosMode = false;
+let bandBrosOctave = BAND_BROS_DEFAULT_OCTAVE;
+const bandBrosModifiers = {
+  buttonL2: false, // -1 semitone (b)
+  buttonR2: false, // +1 semitone (#)
+};
+/** @type {Map<string, number>} */
+const bandBrosHeldNotes = new Map();
+
+function getBandBrosBaseMidi() {
+  return (bandBrosOctave + 1) * 12;
+}
+
+function getBandBrosAccidentalShift() {
+  return (bandBrosModifiers.buttonR2 ? 1 : 0) - (bandBrosModifiers.buttonL2 ? 1 : 0);
+}
+
+function stepBandBrosOctave(delta) {
+  const next = Math.max(BAND_BROS_MIN_OCTAVE, Math.min(BAND_BROS_MAX_OCTAVE, bandBrosOctave + delta));
+  if (next === bandBrosOctave) return;
+  bandBrosOctave = next;
+  haptics.trigger('tick');
+  updateBandBrosPianoGuide();
+}
+
+function updateBandBrosPianoGuide() {
+  if (!waterfallVisualizer) return;
+  if (!isBandBrosMode) {
+    waterfallVisualizer.setPianoButtonGuide(null);
+    return;
+  }
+  const baseMidi = getBandBrosBaseMidi();
+  const accidental = getBandBrosAccidentalShift();
+  const guide = new Map();
+  for (const spec of BAND_BROS_BUTTONS) {
+    const midi = baseMidi + spec.offset + accidental;
+    if (midi >= 21 && midi <= 108) {
+      guide.set(midi, { symbol: spec.symbol, color: spec.color });
+    }
+  }
+  waterfallVisualizer.setPianoButtonGuide(guide);
+}
+
+function syncBandBrosPressedHighlights() {
+  if (!waterfallVisualizer) return;
+  waterfallVisualizer.setExtraPressedPianoMidis(bandBrosHeldNotes.values());
+}
+
+function releaseAllBandBrosNotes({ resetModifiers = false } = {}) {
+  for (const midi of bandBrosHeldNotes.values()) {
+    if (activePianoMidi !== midi) {
+      pianoSynth.noteOff(midi);
+    }
+  }
+  bandBrosHeldNotes.clear();
+  if (resetModifiers) {
+    bandBrosModifiers.buttonL2 = false;
+    bandBrosModifiers.buttonR2 = false;
+    if (isBandBrosMode) {
+      updateBandBrosPianoGuide();
+    }
+  }
+  syncBandBrosPressedHighlights();
+}
+
+function toggleBandBrosMode() {
+  isBandBrosMode = !isBandBrosMode;
+  if (isBandBrosMode) {
+    isCreateHeld = false;
+    bandBrosOctave = BAND_BROS_DEFAULT_OCTAVE;
+    ocarinaSynth.stopAll();
+    drumSynth.stopAll();
+    resetDrumTriggerState();
+    simulatedCursor.resetGamepadState();
+    releaseAllBandBrosNotes({ resetModifiers: true });
+    updateBandBrosPianoGuide();
+    haptics.trigger('toggleOn');
+    log("[Band Bros] Mode ON — ↓=C ←=D ↑=E →=F □=G ✕=A ○=B △=C' | L1/R1=octave L2=♭ R2=♯ (Options to exit)");
+  } else {
+    releaseAllBandBrosNotes({ resetModifiers: true });
+    updateBandBrosPianoGuide();
+    haptics.trigger('toggleOff');
+    log('[Band Bros] Mode OFF');
+  }
+}
 
 function midiToNoteName(midi) {
   const names = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
@@ -445,6 +606,12 @@ const simulatedCursor = new DualSenseCursor({
 });
 const registeredPitchContexts = new WeakSet();
 let masterInput = null;
+let captureBusInput = null;
+let captureAudioPassthroughGain = null;
+let suppressCapturedAudioOutput = false;
+/** @type {string | null} */
+let capturedDisplaySurface = null;
+let isCapturePausedForFeedback = false;
 let speakerGain = null;
 let masterGraphPromise = null;
 let isMasterGraphActive = false;
@@ -455,7 +622,444 @@ let dataArray = null;
 let activeAudioNodes = [];
 let activeSourceNode = null;
 let captureAnalyserNode = null;
+let captureAnalyserNodeR = null;
+let captureRawAnalyser = null;
 let captureTimeData = null;
+let captureTimeDataR = null;
+let captureRawTimeData = null;
+let captureRawFreqData = null;
+let captureMeterNodes = [];
+
+// Two-stage USB capture feedback loop guard (only active on system/screen capture, never tab capture):
+//   Stage 1 watches raw captured audio (true linear FFT power + time-domain RMS/peak) for sustained
+//           runaway saturation/climb, haptic-band fold-down ringing, or narrowband comb howl.
+//   Stage 2 verifies causality via USB output mute-probe:
+//           - Immediate cut on >15 dB collapse that stays collapsed through the full mute window.
+//           - For moderate drops (feedback riding on top of playing music), requires TWO asynchronous
+//             mute-drop + unmute-rebound cycles (260 ms then 340 ms) so rhythmic beats can't fool it.
+const usbFeedbackGuard = {
+  history: [],
+  runawaySinceMs: 0,
+  climbSinceMs: 0,
+  lowRingSinceMs: 0,
+  tonalSinceMs: 0,
+  /** @type {'idle' | 'muting1' | 'rebound1' | 'muting2'} */
+  phase: 'idle',
+  probeReason: '',
+  probeStartMs: 0,
+  probePreRms: 0,
+  probePreLowRms: 0,
+  probeMinPostRms: Infinity,
+  probeMinPostLowRms: Infinity,
+  probeEndRmsSum: 0,
+  probeEndLowSum: 0,
+  probeEndCount: 0,
+  probeCollapsedFrames: 0,
+  reboundStartMs: 0,
+  reboundMaxRms: 0,
+  reboundMaxLowRms: 0,
+  mute2StartMs: 0,
+  mute2EndRmsSum: 0,
+  mute2EndLowSum: 0,
+  mute2EndCount: 0,
+  probeSafetyTimer: null,
+  cooldownUntilMs: 0,
+  falseAlarms: 0,
+  stopping: false,
+};
+
+function setUsbProbeMuted(muted) {
+  const m = Boolean(muted);
+  if (typeof dualsense.setUsbOutputMuted === 'function') {
+    dualsense.setUsbOutputMuted(m);
+  } else if (dualsense._usbOutputNode) {
+    try {
+      dualsense._usbOutputNode.port.postMessage({ action: 'set-probe-mute', muted: m });
+    } catch {}
+  }
+  if (dualsense.hapticInput) {
+    dualsense.hapticInput.gain.value = m ? 0.0 : 1.0;
+  }
+  if (dualsense.audioInput) {
+    dualsense.audioInput.gain.value = m ? 0.0 : 1.0;
+  }
+}
+
+function resetUsbFeedbackGuard({ unmute = true } = {}) {
+  if (usbFeedbackGuard.probeSafetyTimer !== null) {
+    clearTimeout(usbFeedbackGuard.probeSafetyTimer);
+    usbFeedbackGuard.probeSafetyTimer = null;
+  }
+  const wasMuted = usbFeedbackGuard.phase === 'muting1' || usbFeedbackGuard.phase === 'muting2';
+  usbFeedbackGuard.history.length = 0;
+  usbFeedbackGuard.runawaySinceMs = 0;
+  usbFeedbackGuard.climbSinceMs = 0;
+  usbFeedbackGuard.lowRingSinceMs = 0;
+  usbFeedbackGuard.tonalSinceMs = 0;
+  usbFeedbackGuard.phase = 'idle';
+  usbFeedbackGuard.probeReason = '';
+  usbFeedbackGuard.probeStartMs = 0;
+  usbFeedbackGuard.probePreRms = 0;
+  usbFeedbackGuard.probePreLowRms = 0;
+  usbFeedbackGuard.probeMinPostRms = Infinity;
+  usbFeedbackGuard.probeMinPostLowRms = Infinity;
+  usbFeedbackGuard.probeEndRmsSum = 0;
+  usbFeedbackGuard.probeEndLowSum = 0;
+  usbFeedbackGuard.probeEndCount = 0;
+  usbFeedbackGuard.probeCollapsedFrames = 0;
+  usbFeedbackGuard.reboundStartMs = 0;
+  usbFeedbackGuard.reboundMaxRms = 0;
+  usbFeedbackGuard.reboundMaxLowRms = 0;
+  usbFeedbackGuard.mute2StartMs = 0;
+  usbFeedbackGuard.mute2EndRmsSum = 0;
+  usbFeedbackGuard.mute2EndLowSum = 0;
+  usbFeedbackGuard.mute2EndCount = 0;
+  usbFeedbackGuard.cooldownUntilMs = 0;
+  usbFeedbackGuard.falseAlarms = 0;
+  usbFeedbackGuard.stopping = false;
+  if (unmute && wasMuted) {
+    setUsbProbeMuted(false);
+  }
+}
+
+function triggerUsbFeedbackCut(reason, detail) {
+  if (usbFeedbackGuard.probeSafetyTimer !== null) {
+    clearTimeout(usbFeedbackGuard.probeSafetyTimer);
+    usbFeedbackGuard.probeSafetyTimer = null;
+  }
+  usbFeedbackGuard.stopping = true;
+  usbFeedbackGuard.phase = 'idle';
+  isCapturePausedForFeedback = true;
+  setUsbProbeMuted(true);
+  log(
+    `[Audio] Feedback loop detected on USB capture (${reason}: ${detail}) — pausing audio stream while holding capture. ` +
+    `Switch to Bluetooth to resume automatically, or re-capture a Chrome Tab.`
+  );
+  // Stop audio routing immediately to kill feedback, but keep window.activeMediaStream alive
+  // so switching to Bluetooth resumes the existing capture seamlessly.
+  stopAudioStream();
+  setUsbProbeMuted(false);
+  usbFeedbackGuard.stopping = false;
+  haptics.trigger('toggleOff');
+  showFeedbackWarningDialog();
+}
+
+function finishUsbFeedbackFalseAlarm(nowMs) {
+  if (usbFeedbackGuard.probeSafetyTimer !== null) {
+    clearTimeout(usbFeedbackGuard.probeSafetyTimer);
+    usbFeedbackGuard.probeSafetyTimer = null;
+  }
+  const prevReason = usbFeedbackGuard.probeReason;
+  const wasMuted = usbFeedbackGuard.phase === 'muting1' || usbFeedbackGuard.phase === 'muting2';
+  usbFeedbackGuard.phase = 'idle';
+  usbFeedbackGuard.probeReason = '';
+  usbFeedbackGuard.runawaySinceMs = 0;
+  usbFeedbackGuard.climbSinceMs = 0;
+  usbFeedbackGuard.lowRingSinceMs = 0;
+  usbFeedbackGuard.tonalSinceMs = 0;
+  if (wasMuted) {
+    setUsbProbeMuted(false);
+  }
+  usbFeedbackGuard.falseAlarms++;
+  const backoffMs = prevReason === 'runaway'
+    ? 5000
+    : Math.min(25000, 8000 + usbFeedbackGuard.falseAlarms * 4000);
+  usbFeedbackGuard.cooldownUntilMs = nowMs + backoffMs;
+}
+
+function armUsbProbeSafetyTimer(timeoutMs) {
+  if (usbFeedbackGuard.probeSafetyTimer !== null) {
+    clearTimeout(usbFeedbackGuard.probeSafetyTimer);
+  }
+  usbFeedbackGuard.probeSafetyTimer = setTimeout(() => {
+    usbFeedbackGuard.probeSafetyTimer = null;
+    if (usbFeedbackGuard.phase === 'muting1' || usbFeedbackGuard.phase === 'muting2') {
+      stepUsbFeedbackGuard(performance.now());
+      if (usbFeedbackGuard.phase === 'muting1' || usbFeedbackGuard.phase === 'muting2') {
+        finishUsbFeedbackFalseAlarm(performance.now());
+      }
+    }
+  }, timeoutMs);
+}
+
+function stepUsbFeedbackGuard(nowMs = performance.now()) {
+  if (
+    usbFeedbackGuard.stopping ||
+    !isCapturing ||
+    !isAudioStreaming ||
+    dualsense.transport !== 'usb' ||
+    capturedDisplaySurface === 'browser' ||
+    !captureRawAnalyser ||
+    !captureRawTimeData ||
+    !captureRawFreqData
+  ) {
+    if (usbFeedbackGuard.phase !== 'idle') {
+      resetUsbFeedbackGuard({ unmute: true });
+    }
+    return;
+  }
+
+  const soundOutActive = Boolean(
+    dualsense.controls.isSoundEnabled &&
+    dualsense.controls.currentVolume > 0 &&
+    !suppressCapturedAudioOutput
+  );
+  const hapticsOutActive = Boolean(
+    dualsense.controls.isHapticsEnabled &&
+    dualsense.controls.currentHaptics > 0 &&
+    dualsense.usbAudioInfo?.hapticsCapable
+  );
+  if (!soundOutActive && !hapticsOutActive) {
+    if (usbFeedbackGuard.phase !== 'idle') {
+      resetUsbFeedbackGuard({ unmute: true });
+    }
+    usbFeedbackGuard.runawaySinceMs = 0;
+    usbFeedbackGuard.climbSinceMs = 0;
+    usbFeedbackGuard.lowRingSinceMs = 0;
+    usbFeedbackGuard.tonalSinceMs = 0;
+    return;
+  }
+
+  captureRawAnalyser.getFloatTimeDomainData(captureRawTimeData);
+  let sumSq = 0;
+  let peak = 0;
+  for (let i = 0; i < captureRawTimeData.length; i++) {
+    const s = captureRawTimeData[i];
+    sumSq += s * s;
+    const a = s < 0 ? -s : s;
+    if (a > peak) peak = a;
+  }
+  const rms = Math.sqrt(sumSq / captureRawTimeData.length);
+
+  // Compute TRUE linear power from float dB spectrum (bin width = 48000 / 1024 = 46.875 Hz)
+  captureRawAnalyser.getFloatFrequencyData(captureRawFreqData);
+  let lowPower = 0;
+  let highPower = 0;
+  let allPower = 0;
+  let maxBinPower = 0;
+  let binCount = 0;
+  for (let b = 1; b <= 120 && b < captureRawFreqData.length; b++) {
+    const db = captureRawFreqData[b];
+    const p = (Number.isFinite(db) && db > -110) ? Math.pow(10, db / 10) : 0;
+    if (b <= 8) lowPower += p;         // ~47 - 375 Hz (haptic band)
+    else if (b >= 10) highPower += p;  // ~468 - 5625 Hz (mids & highs)
+    allPower += p;
+    if (p > maxBinPower) maxBinPower = p;
+    binCount++;
+  }
+  const lowRms = Math.sqrt(lowPower);
+  const lowRatio = lowPower / (lowPower + highPower + 1e-12);
+  const tonalPeakRatio = maxBinPower / ((allPower / Math.max(1, binCount)) + 1e-12);
+
+  // Stage 2A: First mute-probe (260 ms)
+  if (usbFeedbackGuard.phase === 'muting1') {
+    const elapsed = nowMs - usbFeedbackGuard.probeStartMs;
+    if (elapsed >= 75) {
+      if (rms < usbFeedbackGuard.probeMinPostRms) usbFeedbackGuard.probeMinPostRms = rms;
+      if (lowRms < usbFeedbackGuard.probeMinPostLowRms) usbFeedbackGuard.probeMinPostLowRms = lowRms;
+      if (rms < usbFeedbackGuard.probePreRms * 0.18) {
+        usbFeedbackGuard.probeCollapsedFrames++;
+      } else {
+        usbFeedbackGuard.probeCollapsedFrames = 0;
+      }
+    }
+    if (elapsed >= 195) {
+      usbFeedbackGuard.probeEndRmsSum += rms;
+      usbFeedbackGuard.probeEndLowSum += lowRms;
+      usbFeedbackGuard.probeEndCount++;
+    }
+
+    if (elapsed < 260) return;
+
+    const endRms = usbFeedbackGuard.probeEndCount > 0 ? usbFeedbackGuard.probeEndRmsSum / usbFeedbackGuard.probeEndCount : rms;
+    const endLowRms = usbFeedbackGuard.probeEndCount > 0 ? usbFeedbackGuard.probeEndLowSum / usbFeedbackGuard.probeEndCount : lowRms;
+    const endRmsRatio = endRms / Math.max(1e-5, usbFeedbackGuard.probePreRms);
+    const endLowRatio = usbFeedbackGuard.probePreLowRms > 1e-5
+      ? (endLowRms / usbFeedbackGuard.probePreLowRms)
+      : endRmsRatio;
+    const dropDb = (-20 * Math.log10(Math.max(1e-4, Math.min(endRmsRatio, endLowRatio)))).toFixed(1);
+
+    // Unambiguous >15 dB collapse that STAYS collapsed through the full mute window
+    if (
+      (endRmsRatio < 0.18 && usbFeedbackGuard.probeCollapsedFrames >= 3) ||
+      (usbFeedbackGuard.probeReason === 'haptic-ringing' && endLowRatio < 0.16 && endRmsRatio < 0.30)
+    ) {
+      triggerUsbFeedbackCut(usbFeedbackGuard.probeReason, `capture collapsed ${dropDb} dB on output mute`);
+      return;
+    }
+
+    // Moderate drop (e.g. feedback riding on top of playing music): require a second asynchronous
+    // unmute-rebound + mute-drop cycle so rhythmic beats can never trigger a false cut.
+    if (endRmsRatio < 0.52 || endLowRatio < 0.40) {
+      usbFeedbackGuard.phase = 'rebound1';
+      usbFeedbackGuard.reboundStartMs = nowMs;
+      usbFeedbackGuard.reboundMaxRms = 0;
+      usbFeedbackGuard.reboundMaxLowRms = 0;
+      usbFeedbackGuard.probeMinPostRms = endRms;
+      usbFeedbackGuard.probeMinPostLowRms = endLowRms;
+      setUsbProbeMuted(false);
+      return;
+    }
+
+    finishUsbFeedbackFalseAlarm(nowMs);
+    return;
+  }
+
+  // Stage 2B: Rebound check (200 ms unmuted) -> if signal rebounds, launch asynchronous Mute #2 (340 ms)
+  if (usbFeedbackGuard.phase === 'rebound1') {
+    const elapsed = nowMs - usbFeedbackGuard.reboundStartMs;
+    if (elapsed >= 60) {
+      if (rms > usbFeedbackGuard.reboundMaxRms) usbFeedbackGuard.reboundMaxRms = rms;
+      if (lowRms > usbFeedbackGuard.reboundMaxLowRms) usbFeedbackGuard.reboundMaxLowRms = lowRms;
+    }
+    if (elapsed < 200) return;
+
+    const rmsRebounded = usbFeedbackGuard.reboundMaxRms > Math.max(0.025, usbFeedbackGuard.probeMinPostRms * 1.65);
+    const lowRebounded =
+      usbFeedbackGuard.probeMinPostLowRms > 1e-6 &&
+      usbFeedbackGuard.reboundMaxLowRms > usbFeedbackGuard.probeMinPostLowRms * 1.8 &&
+      usbFeedbackGuard.reboundMaxLowRms > usbFeedbackGuard.probePreLowRms * 0.65;
+
+    if (rmsRebounded || lowRebounded) {
+      usbFeedbackGuard.phase = 'muting2';
+      usbFeedbackGuard.mute2StartMs = nowMs;
+      usbFeedbackGuard.mute2EndRmsSum = 0;
+      usbFeedbackGuard.mute2EndLowSum = 0;
+      usbFeedbackGuard.mute2EndCount = 0;
+      setUsbProbeMuted(true);
+      armUsbProbeSafetyTimer(400);
+      return;
+    }
+
+    finishUsbFeedbackFalseAlarm(nowMs);
+    return;
+  }
+
+  // Stage 2C: Second mute-probe at a different duration (340 ms) to rule out periodic beat coincidence
+  if (usbFeedbackGuard.phase === 'muting2') {
+    const elapsed = nowMs - usbFeedbackGuard.mute2StartMs;
+    if (elapsed >= 250) {
+      usbFeedbackGuard.mute2EndRmsSum += rms;
+      usbFeedbackGuard.mute2EndLowSum += lowRms;
+      usbFeedbackGuard.mute2EndCount++;
+    }
+    if (elapsed < 340) return;
+
+    const endRms2 = usbFeedbackGuard.mute2EndCount > 0 ? usbFeedbackGuard.mute2EndRmsSum / usbFeedbackGuard.mute2EndCount : rms;
+    const endLowRms2 = usbFeedbackGuard.mute2EndCount > 0 ? usbFeedbackGuard.mute2EndLowSum / usbFeedbackGuard.mute2EndCount : lowRms;
+    const rmsDrop2 = endRms2 / Math.max(1e-5, usbFeedbackGuard.reboundMaxRms);
+    const lowDrop2 = usbFeedbackGuard.reboundMaxLowRms > 1e-5
+      ? (endLowRms2 / usbFeedbackGuard.reboundMaxLowRms)
+      : rmsDrop2;
+
+    if (rmsDrop2 < 0.52 || lowDrop2 < 0.40) {
+      triggerUsbFeedbackCut(
+        usbFeedbackGuard.probeReason,
+        `2x confirmed mute-drop/rebound lock (rms ${usbFeedbackGuard.reboundMaxRms.toFixed(3)} -> ${endRms2.toFixed(3)})`
+      );
+      return;
+    }
+
+    finishUsbFeedbackFalseAlarm(nowMs);
+    return;
+  }
+
+  // Record ~550 ms history for multi-round-trip climb & pre-probe stability checks
+  const hist = usbFeedbackGuard.history;
+  hist.push({ t: nowMs, rms, peak, lowRms });
+  while (hist.length > 2 && nowMs - hist[0].t > 560) {
+    hist.shift();
+  }
+
+  if (nowMs < usbFeedbackGuard.cooldownUntilMs || rms < 0.018) {
+    usbFeedbackGuard.runawaySinceMs = 0;
+    usbFeedbackGuard.climbSinceMs = 0;
+    usbFeedbackGuard.lowRingSinceMs = 0;
+    usbFeedbackGuard.tonalSinceMs = 0;
+    return;
+  }
+
+  // Reference levels from ~100 ms ago (stability) and ~340 ms ago (multi-cycle loopback climb)
+  let earlier100Rms = 0;
+  let earlier340Rms = 0;
+  for (let i = hist.length - 1; i >= 0; i--) {
+    const age = nowMs - hist[i].t;
+    if (!earlier100Rms && age >= 95) earlier100Rms = hist[i].rms;
+    if (!earlier340Rms && age >= 320) {
+      earlier340Rms = hist[i].rms;
+      break;
+    }
+  }
+  const isSteadyOrRising = earlier100Rms <= 0 || rms >= earlier100Rms * 0.72;
+
+  // Trigger A: Sustained runaway saturation or multi-cycle climb (longer than kick transients)
+  if (peak >= 0.60 && rms >= 0.28) {
+    if (!usbFeedbackGuard.runawaySinceMs) usbFeedbackGuard.runawaySinceMs = nowMs;
+  } else {
+    usbFeedbackGuard.runawaySinceMs = 0;
+  }
+  if (rms >= 0.18 && peak >= 0.42 && earlier340Rms >= 0.015 && rms >= earlier340Rms * 2.2) {
+    if (!usbFeedbackGuard.climbSinceMs) usbFeedbackGuard.climbSinceMs = nowMs;
+  } else {
+    usbFeedbackGuard.climbSinceMs = 0;
+  }
+
+  // Trigger B: Sustained haptic-band fold-down ringing (true linear power < 375 Hz dominates)
+  if (hapticsOutActive && rms >= 0.022 && lowRatio >= 0.90 && isSteadyOrRising) {
+    if (!usbFeedbackGuard.lowRingSinceMs) usbFeedbackGuard.lowRingSinceMs = nowMs;
+  } else {
+    usbFeedbackGuard.lowRingSinceMs = 0;
+  }
+
+  // Trigger C: Sustained narrowband comb/howl ringing
+  if (rms >= 0.025 && tonalPeakRatio >= 28 && isSteadyOrRising) {
+    if (!usbFeedbackGuard.tonalSinceMs) usbFeedbackGuard.tonalSinceMs = nowMs;
+  } else {
+    usbFeedbackGuard.tonalSinceMs = 0;
+  }
+
+  let suspectReason = '';
+  if (usbFeedbackGuard.runawaySinceMs && nowMs - usbFeedbackGuard.runawaySinceMs >= 300) {
+    suspectReason = 'runaway';
+  } else if (usbFeedbackGuard.climbSinceMs && nowMs - usbFeedbackGuard.climbSinceMs >= 180) {
+    suspectReason = 'runaway';
+  } else if (usbFeedbackGuard.lowRingSinceMs && nowMs - usbFeedbackGuard.lowRingSinceMs >= 550) {
+    suspectReason = 'haptic-ringing';
+  } else if (usbFeedbackGuard.tonalSinceMs && nowMs - usbFeedbackGuard.tonalSinceMs >= 450) {
+    suspectReason = 'tonal-ringing';
+  }
+  if (!suspectReason) return;
+
+  // Compute baseline pre-probe RMS & haptic-band RMS from last ~75 ms
+  let preSum = 0;
+  let preLowSum = 0;
+  let preCount = 0;
+  for (let i = hist.length - 1; i >= 0; i--) {
+    if (nowMs - hist[i].t <= 80) {
+      preSum += hist[i].rms;
+      preLowSum += hist[i].lowRms;
+      preCount++;
+    } else {
+      break;
+    }
+  }
+  const preRms = Math.max(0.02, preCount > 0 ? preSum / preCount : rms);
+  const preLowRms = preCount > 0 ? preLowSum / preCount : lowRms;
+
+  usbFeedbackGuard.phase = 'muting1';
+  usbFeedbackGuard.probeReason = suspectReason;
+  usbFeedbackGuard.probeStartMs = nowMs;
+  usbFeedbackGuard.probePreRms = preRms;
+  usbFeedbackGuard.probePreLowRms = preLowRms;
+  usbFeedbackGuard.probeMinPostRms = Infinity;
+  usbFeedbackGuard.probeMinPostLowRms = Infinity;
+  usbFeedbackGuard.probeEndRmsSum = 0;
+  usbFeedbackGuard.probeEndLowSum = 0;
+  usbFeedbackGuard.probeEndCount = 0;
+  usbFeedbackGuard.probeCollapsedFrames = 0;
+  setUsbProbeMuted(true);
+  armUsbProbeSafetyTimer(320);
+}
 
 let isCapturing = false;
 let isAudioStreaming = false;
@@ -522,6 +1126,8 @@ const filterResponseCanvas = document.getElementById("filter-response-canvas");
 
 const brandLogoCanvas = document.getElementById("brand-logo-canvas");
 const jitterPill = document.getElementById("jitter-pill");
+const controllerIdBadge = document.getElementById("controller-id-badge");
+const controllerIdTris = document.getElementById("controller-id-tris");
 const jitterCanvas = document.getElementById("jitter-canvas");
 const jitterStats = document.getElementById("jitter-stats");
 const spectralCanvas = document.getElementById('spectral-canvas');
@@ -605,6 +1211,168 @@ const modelDialogProgressText = document.getElementById("model-dialog-progress-t
 const modelDialogError = document.getElementById("model-dialog-error");
 const modelDialogCancelBtn = document.getElementById("model-dialog-cancel-btn");
 const modelDialogConfirmBtn = document.getElementById("model-dialog-confirm-btn");
+
+// Transport compatibility & feedback warning dialogs
+const transportWarningDialog = document.getElementById("transport-warning-dialog");
+const transportWarningTitle = document.getElementById("transport-warning-title");
+const transportWarningBadge = document.getElementById("transport-warning-badge");
+const transportWarningDesc = document.getElementById("transport-warning-desc");
+const transportWarningTip = document.getElementById("transport-warning-tip");
+const transportSameDeviceNote = document.getElementById("transport-same-device-note");
+const transportRetryBtn = document.getElementById("transport-retry-btn");
+const transportContinueBtn = document.getElementById("transport-continue-btn");
+const transportDisconnectBtn = document.getElementById("transport-disconnect-btn");
+
+const feedbackWarningDialog = document.getElementById("feedback-warning-dialog");
+const feedbackWarningTip = document.getElementById("feedback-warning-tip");
+const feedbackSameDeviceNote = document.getElementById("feedback-same-device-note");
+const feedbackDismissBtn = document.getElementById("feedback-dismiss-btn");
+const feedbackSwitchBtBtn = document.getElementById("feedback-switch-bt-btn");
+const feedbackRetryBtn = document.getElementById("feedback-retry-btn");
+
+function syncTransportWarningButtons() {
+  if (!transportWarningDialog || transportWarningDialog.hidden) return;
+  const connected = dualsense.isConnected;
+  if (transportContinueBtn) transportContinueBtn.hidden = !connected;
+  if (transportDisconnectBtn) transportDisconnectBtn.textContent = connected ? 'Disconnect' : 'Cancel';
+}
+
+function hideTransportWarningDialog() {
+  if (transportWarningDialog) transportWarningDialog.hidden = true;
+  if (transportSameDeviceNote) transportSameDeviceNote.hidden = true;
+}
+
+function showTransportWarningDialog(info) {
+  if (!transportWarningDialog || !info) return;
+  if (transportWarningTitle) transportWarningTitle.textContent = info.title;
+  if (transportWarningBadge) transportWarningBadge.textContent = info.badge;
+  if (transportWarningDesc) transportWarningDesc.textContent = info.desc;
+  if (transportWarningTip) transportWarningTip.textContent = info.tip;
+  if (transportSameDeviceNote) transportSameDeviceNote.hidden = true;
+  transportWarningDialog.hidden = false;
+  syncTransportWarningButtons();
+  if (transportRetryBtn) transportRetryBtn.focus();
+}
+
+function hideFeedbackWarningDialog() {
+  if (feedbackWarningDialog) feedbackWarningDialog.hidden = true;
+  if (feedbackSameDeviceNote) feedbackSameDeviceNote.hidden = true;
+}
+
+async function dismissFeedbackWarningDialog() {
+  hideFeedbackWarningDialog();
+  if (isCapturePausedForFeedback) {
+    isCapturePausedForFeedback = false;
+    await stopCaptureSystemAudio();
+  }
+}
+
+function showFeedbackWarningDialog() {
+  if (!feedbackWarningDialog) return;
+  const offerBtSwitch = HOST_PLATFORM === 'windows';
+  if (feedbackWarningTip) {
+    feedbackWarningTip.textContent = offerBtSwitch
+      ? 'Tip: Click Switch to Bluetooth to keep your current screen capture — you can unplug the USB cable first (this prompt stays open), and capture will resume automatically as soon as Bluetooth connects.'
+      : 'Tip: To use Entire Screen capture over USB, set your OS default sound output to your computer speakers or headphones instead of the DualSense, or pick a Chrome Tab instead.';
+  }
+  if (feedbackSameDeviceNote) feedbackSameDeviceNote.hidden = true;
+  if (feedbackSwitchBtBtn) {
+    feedbackSwitchBtBtn.hidden = !offerBtSwitch;
+  }
+  if (feedbackRetryBtn) {
+    feedbackRetryBtn.classList.toggle('btn-warning-primary', !offerBtSwitch);
+    feedbackRetryBtn.classList.toggle('btn-secondary', offerBtSwitch);
+  }
+  feedbackWarningDialog.hidden = false;
+  if (offerBtSwitch && feedbackSwitchBtBtn) {
+    feedbackSwitchBtBtn.focus();
+  } else if (feedbackRetryBtn) {
+    feedbackRetryBtn.focus();
+  }
+}
+
+if (transportRetryBtn) {
+  transportRetryBtn.addEventListener('click', async () => {
+    if (transportSameDeviceNote) transportSameDeviceNote.hidden = true;
+    // Keep the prompt open while granting permission so the user can pick another option if they cancel.
+    const ok = await dualsense.connect();
+    syncTransportWarningButtons();
+    if (ok && dualsense.lastConnectWasSameDevice && transportSameDeviceNote) {
+      transportSameDeviceNote.hidden = false;
+    }
+  });
+}
+
+if (transportContinueBtn) {
+  transportContinueBtn.addEventListener('click', async () => {
+    hideTransportWarningDialog();
+    // User explicitly accepted this device; now revoke any other previously tried permissions.
+    await dualsense.forgetOtherDevices();
+  });
+}
+
+if (transportDisconnectBtn) {
+  transportDisconnectBtn.addEventListener('click', async () => {
+    hideTransportWarningDialog();
+    if (dualsense.isConnected) {
+      stopAudioStream();
+      await dualsense.disconnect({ forget: true });
+    } else {
+      await dualsense.forgetOtherDevices(null);
+    }
+    updateUiState();
+  });
+}
+
+if (feedbackDismissBtn) {
+  feedbackDismissBtn.addEventListener('click', () => {
+    dismissFeedbackWarningDialog();
+  });
+}
+
+if (feedbackRetryBtn) {
+  feedbackRetryBtn.addEventListener('click', () => {
+    hideFeedbackWarningDialog();
+    isCapturePausedForFeedback = false;
+    // Drop the old Entire Screen capture synchronously before launching getDisplayMedia on this click gesture
+    stopCaptureSystemAudio();
+    toggleCaptureSystemAudio();
+  });
+}
+
+if (feedbackSwitchBtBtn) {
+  feedbackSwitchBtBtn.addEventListener('click', async () => {
+    if (feedbackSameDeviceNote) feedbackSameDeviceNote.hidden = true;
+    // Keep the prompt open while granting Bluetooth HID permission so the user can still choose
+    // another option if they cancel or unplug USB first.
+    const ok = await dualsense.connect();
+    if (ok && (dualsense.lastConnectWasSameDevice || dualsense.transport === 'usb')) {
+      if (feedbackSameDeviceNote) feedbackSameDeviceNote.hidden = false;
+    }
+  });
+}
+
+if (feedbackWarningDialog) {
+  feedbackWarningDialog.addEventListener('click', (e) => {
+    if (e.target === feedbackWarningDialog) dismissFeedbackWarningDialog();
+  });
+}
+
+window.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (feedbackWarningDialog && !feedbackWarningDialog.hidden) {
+    e.preventDefault();
+    dismissFeedbackWarningDialog();
+  } else if (transportWarningDialog && !transportWarningDialog.hidden) {
+    e.preventDefault();
+    hideTransportWarningDialog();
+    if (dualsense.isConnected) {
+      dualsense.forgetOtherDevices();
+    } else {
+      dualsense.forgetOtherDevices(null);
+    }
+  }
+});
 
 let activeF0Mode = 'swift-f0';
 const loadedOptionalF0InWorker = new Set();
@@ -1505,12 +2273,216 @@ function resetBatteryTile() {
   }
 }
 
+const CONTROLLER_BADGE_SALT_STORAGE_KEY = 'dullshark-controller-badge-salt-v1';
+const CONTROLLER_BADGE_PALETTE_16 = [
+  '#ef4444', // 0: crimson red
+  '#f97316', // 1: tangerine orange
+  '#f59e0b', // 2: amber gold
+  '#facc15', // 3: canary yellow
+  '#a3e635', // 4: lime chartreuse
+  '#22c55e', // 5: emerald green
+  '#14b8a6', // 6: teal
+  '#06b6d4', // 7: cyan
+  '#38bdf8', // 8: sky blue
+  '#3b82f6', // 9: royal blue
+  '#818cf8', // A: indigo periwinkle
+  '#a855f7', // B: vivid purple
+  '#e879f9', // C: orchid magenta
+  '#ec4899', // D: hot pink
+  '#fda4af', // E: soft rose coral
+  '#f8fafc', // F: crisp ice white
+];
+
+/** @type {Uint8Array | null} */
+let cachedBadgeSaltBytes = null;
+let controllerBadgeRenderSeq = 0;
+
+function getOrCreateControllerBadgeSalt() {
+  if (cachedBadgeSaltBytes) return cachedBadgeSaltBytes;
+  try {
+    const stored = localStorage.getItem(CONTROLLER_BADGE_SALT_STORAGE_KEY);
+    if (stored && /^[0-9a-f]{32}$/i.test(stored)) {
+      const bytes = new Uint8Array(16);
+      for (let i = 0; i < 16; i++) {
+        bytes[i] = parseInt(stored.slice(i * 2, i * 2 + 2), 16);
+      }
+      cachedBadgeSaltBytes = bytes;
+      return bytes;
+    }
+  } catch {}
+
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  try {
+    localStorage.setItem(CONTROLLER_BADGE_SALT_STORAGE_KEY, hex);
+  } catch {}
+  cachedBadgeSaltBytes = bytes;
+  return bytes;
+}
+
+/**
+ * Derive 12 irreversible 4-bit nibbles (0..15) from client salt + VID + PID + full 6-byte MAC
+ * using SHA-256 so badges are deterministic per client but screenshots cannot leak the raw MAC.
+ * @param {number[]} macBytes
+ * @param {number | undefined} vendorId
+ * @param {number | undefined} productId
+ * @returns {Promise<number[]>}
+ */
+async function computeSaltedBadgeNibbles(macBytes, vendorId, productId) {
+  const salt = getOrCreateControllerBadgeSalt();
+  const payload = new Uint8Array(salt.length + 4 + macBytes.length);
+  payload.set(salt, 0);
+  const vid = typeof vendorId === 'number' ? vendorId : 0;
+  const pid = typeof productId === 'number' ? productId : 0;
+  payload[salt.length + 0] = (vid >> 8) & 0xFF;
+  payload[salt.length + 1] = vid & 0xFF;
+  payload[salt.length + 2] = (pid >> 8) & 0xFF;
+  payload[salt.length + 3] = pid & 0xFF;
+  for (let i = 0; i < macBytes.length; i++) {
+    payload[salt.length + 4 + i] = macBytes[i] & 0xFF;
+  }
+
+  let digestBytes;
+  if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+    const hashBuf = await crypto.subtle.digest('SHA-256', payload);
+    digestBytes = new Uint8Array(hashBuf);
+  } else {
+    // Synchronous fallback mixer if SubtleCrypto is unavailable
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < payload.length; i++) {
+      h1 = Math.imul(h1 ^ payload[i], 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ ((payload[i] + i) & 0xFF), 0x85ebca6b) >>> 0;
+    }
+    digestBytes = new Uint8Array([
+      (h1 >>> 24) & 0xFF,
+      (h1 >>> 16) & 0xFF,
+      (h1 >>> 8) & 0xFF,
+      h1 & 0xFF,
+      (h2 >>> 24) & 0xFF,
+      (h2 >>> 16) & 0xFF,
+    ]);
+  }
+
+  const nibbles = [];
+  for (let i = 0; i < 6; i++) {
+    nibbles.push((digestBytes[i] >> 4) & 0x0F, digestBytes[i] & 0x0F);
+  }
+  return nibbles;
+}
+
+function renderControllerIdTriangles(nibbles) {
+  if (!controllerIdTris) return;
+  // Build 12 equilateral triangles (2 rows x 6) in a 60° right-tilted parallelogram matching the battery pill
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const triH = 13.0;
+  const triW = triH / 0.8660254;
+  const halfW = triW * 0.5;
+  const topY = 5.0;
+  const bottomLeftX = 7.93;
+  const shrink = 1 - (1.5 * 0.88) / triH; // exact DullShark 0.88px Euclidean gap
+
+  controllerIdTris.innerHTML = '';
+  let idx = 0;
+  for (let row = 0; row < 2; row++) {
+    const rowY = topY + row * triH;
+    // Row 0 is shifted right by halfW relative to Row 1 to maintain a 60° right-tilted silhouette
+    const rowStartX = bottomLeftX + (1 - row) * halfW;
+    for (let col = 0; col < 6; col++) {
+      const up = (col % 2) === 0;
+      const sx = rowStartX + col * halfW;
+      let x0, y0, x1, y1, x2, y2;
+      if (up) {
+        x0 = sx + halfW; y0 = rowY;
+        x1 = sx;         y1 = rowY + triH;
+        x2 = sx + triW;  y2 = rowY + triH;
+      } else {
+        x0 = sx;         y0 = rowY;
+        x1 = sx + triW;  y1 = rowY;
+        x2 = sx + halfW; y2 = rowY + triH;
+      }
+
+      const mx = (x0 + x1 + x2) / 3;
+      const my = (y0 + y1 + y2) / 3;
+      const p0x = mx + (x0 - mx) * shrink;
+      const p0y = my + (y0 - my) * shrink;
+      const p1x = mx + (x1 - mx) * shrink;
+      const p1y = my + (y1 - my) * shrink;
+      const p2x = mx + (x2 - mx) * shrink;
+      const p2y = my + (y2 - my) * shrink;
+
+      const poly = document.createElementNS(SVG_NS, 'polygon');
+      poly.setAttribute(
+        'points',
+        `${p0x.toFixed(2)},${p0y.toFixed(2)} ${p1x.toFixed(2)},${p1y.toFixed(2)} ${p2x.toFixed(2)},${p2y.toFixed(2)}`
+      );
+      const color = nibbles
+        ? CONTROLLER_BADGE_PALETTE_16[nibbles[idx] & 0x0F]
+        : 'rgba(148, 163, 184, 0.28)';
+      poly.setAttribute('fill', color);
+      controllerIdTris.appendChild(poly);
+      idx++;
+    }
+  }
+}
+
+async function updateControllerIdBadge(info = null) {
+  if (!controllerIdBadge || !controllerIdTris) return;
+  const renderSeq = ++controllerBadgeRenderSeq;
+  const device = info?.device || dualsense.hidDevice;
+  const isConnected = Boolean(info || dualsense.isConnected);
+  controllerIdBadge.hidden = !isConnected;
+  if (!isConnected) {
+    controllerIdTris.innerHTML = '';
+    controllerIdBadge.title = '';
+    return;
+  }
+
+  const productName = info?.productName || device?.productName || 'DualSense Wireless Controller';
+  const vendorId = typeof info?.vendorId === 'number' ? info.vendorId : device?.vendorId;
+  const productId = typeof info?.productId === 'number' ? info.productId : device?.productId;
+  const vendorHex = typeof vendorId === 'number' ? `0x${vendorId.toString(16).toUpperCase().padStart(4, '0')}` : null;
+  const productHex = typeof productId === 'number' ? `0x${productId.toString(16).toUpperCase().padStart(4, '0')}` : null;
+  const vendorName = vendorId === 0x054C ? 'Sony' : null;
+  const vendorLabel = vendorName && vendorHex ? `${vendorName} (${vendorHex})` : (vendorHex || 'Unknown');
+  const productLabel = productHex || 'Unknown';
+  const macAddress = info?.macAddress || dualsense.macAddress || null;
+  const macBytes = (Array.isArray(info?.macBytes) && info.macBytes.length === 6)
+    ? info.macBytes
+    : (Array.isArray(dualsense.macBytes) && dualsense.macBytes.length === 6 ? dualsense.macBytes : null);
+  const transport = info?.transport || dualsense.transport;
+  const transportTag = transport === 'usb' ? 'USB' : transport === 'bluetooth' ? 'Bluetooth' : '';
+
+  const headerLine = transportTag ? `${productName} (${transportTag})` : productName;
+  const tooltip = `${headerLine}\nVendor: ${vendorLabel}\nProduct: ${productLabel}\nDevice address: ${macAddress || 'Unavailable'}`;
+  controllerIdBadge.title = tooltip;
+  controllerIdBadge.setAttribute(
+    'aria-label',
+    `${headerLine}, Vendor ${vendorLabel}, Product ${productLabel}, Device address ${macAddress || 'unavailable'}`
+  );
+
+  if (!macBytes) {
+    renderControllerIdTriangles(null);
+    return;
+  }
+
+  const nibbles = await computeSaltedBadgeNibbles(macBytes, vendorId, productId);
+  if (renderSeq !== controllerBadgeRenderSeq || !dualsense.isConnected) return;
+  renderControllerIdTriangles(nibbles);
+}
+
 function updateUiState() {
   const isConnected = dualsense.isConnected;
 
   document.body.classList.toggle('is-disconnected', !isConnected);
   if (connectBtn) connectBtn.hidden = isConnected;
-  if (jitterPill) jitterPill.hidden = !isConnected;
+  if (jitterPill) jitterPill.hidden = !isConnected || dualsense.transport === 'usb';
+  if (controllerIdBadge) controllerIdBadge.hidden = !isConnected;
   if (batteryTile) batteryTile.hidden = !isConnected;
   if (motionTile) motionTile.hidden = !isConnected;
   if (audioCard) audioCard.hidden = !isConnected;
@@ -1526,7 +2498,9 @@ function updateUiState() {
     requestAnimationFrame(() => {
       syncScrollSpectrumHeight();
       drawFilterResponse();
-      drawJitterChart();
+      if (dualsense.transport !== 'usb') {
+        drawJitterChart();
+      }
       if (waterfallVisualizer) {
         waterfallVisualizer.renderPianoAxis();
         if (!isMasterGraphActive) {
@@ -3079,17 +4053,45 @@ async function ensureMasterAudioGraph() {
     };
 
     try {
+      // Synths (piano/ocarina/drums) feed localMasterInput -> ALWAYS routed to both audio & haptics/visualizers
       const localMasterInput = trackNode(audioContext.createGain());
       localMasterInput.channelCount = 2;
       localMasterInput.channelCountMode = 'explicit';
 
-      const splitter = trackNode(audioContext.createChannelSplitter(2));
-      localMasterInput.connect(splitter);
+      // Captured system/tab audio feeds localCaptureInput -> audio output can be muted independently
+      // when USB DualSense is already the OS default playback device (avoids re-playing OS audio on Ch 0-1)
+      const localCaptureInput = trackNode(audioContext.createGain());
+      localCaptureInput.channelCount = 2;
+      localCaptureInput.channelCountMode = 'explicit';
+      localCaptureInput.channelInterpretation = 'discrete';
 
+      const localCaptureToAudio = trackNode(audioContext.createGain());
+      localCaptureToAudio.channelCount = 2;
+      localCaptureToAudio.channelCountMode = 'explicit';
+      localCaptureToAudio.gain.value = suppressCapturedAudioOutput ? 0.0 : 1.0;
+
+      const audioMixBus = trackNode(audioContext.createGain());
+      audioMixBus.channelCount = 2;
+      audioMixBus.channelCountMode = 'explicit';
+      localMasterInput.connect(audioMixBus);
+      localCaptureInput.connect(localCaptureToAudio);
+      localCaptureToAudio.connect(audioMixBus);
+
+      const audioSplitter = trackNode(audioContext.createChannelSplitter(2));
+      audioMixBus.connect(audioSplitter);
       const audioBusMerger = trackNode(audioContext.createChannelMerger(2));
-      splitter.connect(audioBusMerger, 0, 0);
-      splitter.connect(audioBusMerger, 1, 1);
+      audioSplitter.connect(audioBusMerger, 0, 0);
+      audioSplitter.connect(audioBusMerger, 1, 1);
       audioBusMerger.connect(audioInput);
+
+      const analysisAndHapticBus = trackNode(audioContext.createGain());
+      analysisAndHapticBus.channelCount = 2;
+      analysisAndHapticBus.channelCountMode = 'explicit';
+      localMasterInput.connect(analysisAndHapticBus);
+      localCaptureInput.connect(analysisAndHapticBus);
+
+      const splitter = trackNode(audioContext.createChannelSplitter(2));
+      analysisAndHapticBus.connect(splitter);
 
       const localFilterL = trackNode(audioContext.createBiquadFilter());
       localFilterL.type = demoControls.filterType;
@@ -3199,6 +4201,8 @@ async function ensureMasterAudioGraph() {
       localSpeakerGain.connect(audioContext.destination);
 
       masterInput = localMasterInput;
+      captureBusInput = localCaptureInput;
+      captureAudioPassthroughGain = localCaptureToAudio;
       filterL = localFilterL;
       filterR = localFilterR;
       analyserNode = localAnalyser;
@@ -3252,6 +4256,8 @@ function teardownMasterAudioGraph() {
   }
   activeAudioNodes = [];
   masterInput = null;
+  captureBusInput = null;
+  captureAudioPassthroughGain = null;
   speakerGain = null;
   filterL = null;
   filterR = null;
@@ -3322,11 +4328,55 @@ async function startAudioStream() {
 
       if (window.activeMediaStream) {
         activeSourceNode = audioContext.createMediaStreamSource(window.activeMediaStream);
-        activeSourceNode.connect(bus);
+        activeSourceNode.channelInterpretation = 'discrete';
+
+        // Extract strictly Front L/R (Ch 0 & 1) and discard any Rear/Surround channels (Ch 2 & 3)
+        // so 4-channel Quadraphonic DualSense haptic outputs are never mixed back into capture.
+        const frontSplitter = audioContext.createChannelSplitter(4);
+        frontSplitter.channelInterpretation = 'discrete';
+        const frontOnlyMerger = audioContext.createChannelMerger(2);
+        activeSourceNode.connect(frontSplitter);
+        frontSplitter.connect(frontOnlyMerger, 0, 0);
+        frontSplitter.connect(frontOnlyMerger, 1, 1);
+
+        frontOnlyMerger.connect(captureBusInput || bus);
+        if (captureAudioPassthroughGain) {
+          captureAudioPassthroughGain.gain.value = suppressCapturedAudioOutput ? 0.0 : 1.0;
+        }
         captureAnalyserNode = audioContext.createAnalyser();
         captureAnalyserNode.fftSize = 1024;
+        captureAnalyserNodeR = audioContext.createAnalyser();
+        captureAnalyserNodeR.fftSize = 1024;
+        captureRawAnalyser = audioContext.createAnalyser();
+        captureRawAnalyser.fftSize = 1024;
+        captureRawAnalyser.smoothingTimeConstant = 0.25;
         captureTimeData = new Float32Array(captureAnalyserNode.fftSize);
-        activeSourceNode.connect(captureAnalyserNode);
+        captureTimeDataR = new Float32Array(captureAnalyserNodeR.fftSize);
+        captureRawTimeData = new Float32Array(captureRawAnalyser.fftSize);
+        captureRawFreqData = new Float32Array(captureRawAnalyser.frequencyBinCount);
+        frontOnlyMerger.connect(captureRawAnalyser);
+        resetUsbFeedbackGuard({ unmute: true });
+        const splitter = audioContext.createChannelSplitter(2);
+        captureMeterNodes = [frontSplitter, frontOnlyMerger, splitter];
+        if (typeof audioContext.createIIRFilter === 'function') {
+          // Exact ITU-R BS.1770-4 48 kHz K-weighting stages on the audio thread
+          const kStage1 = audioContext.createIIRFilter(
+            [1.53512485958697, -2.69169618940638, 1.19839281085285],
+            [1.0, -1.69065929318241, 0.73248077421585]
+          );
+          const kStage2 = audioContext.createIIRFilter(
+            [1.0, -2.0, 1.0],
+            [1.0, -1.99004745483398, 0.99007225036621]
+          );
+          frontOnlyMerger.connect(kStage1);
+          kStage1.connect(kStage2);
+          kStage2.connect(splitter);
+          captureMeterNodes.push(kStage1, kStage2);
+        } else {
+          frontOnlyMerger.connect(splitter);
+        }
+        splitter.connect(captureAnalyserNode, 0);
+        splitter.connect(captureAnalyserNodeR, 1);
         updateSpeakerMonitorGain();
         return true;
       } else {
@@ -3362,7 +4412,23 @@ function stopAudioStream() {
     try { captureAnalyserNode.disconnect(); } catch (e) {}
     captureAnalyserNode = null;
   }
+  if (captureAnalyserNodeR) {
+    try { captureAnalyserNodeR.disconnect(); } catch (e) {}
+    captureAnalyserNodeR = null;
+  }
+  if (captureRawAnalyser) {
+    try { captureRawAnalyser.disconnect(); } catch (e) {}
+    captureRawAnalyser = null;
+  }
+  for (const n of captureMeterNodes) {
+    try { n.disconnect(); } catch (e) {}
+  }
+  captureMeterNodes = [];
   captureTimeData = null;
+  captureTimeDataR = null;
+  captureRawTimeData = null;
+  captureRawFreqData = null;
+  resetUsbFeedbackGuard({ unmute: true });
 
   pianoSynth.stopAll();
   ocarinaSynth.stopAll();
@@ -3792,7 +4858,8 @@ function drawBrandLogo() {
 
   if (brandLogoStyledW !== cssW || brandLogoStyledH !== cssH) {
     brandLogoCanvas.style.width = `${cssW}px`;
-    brandLogoCanvas.style.height = `${cssH}px`;
+    brandLogoCanvas.style.height = 'auto';
+    brandLogoCanvas.style.aspectRatio = `${cssW} / ${cssH}`;
     brandLogoStyledW = cssW;
     brandLogoStyledH = cssH;
   }
@@ -3955,7 +5022,7 @@ function drawJitterChart() {
     return;
   }
 
-  const nominalMs = dualsense.controls.framesPerPacket === 1 ? 10.67 : 21.33;
+  const nominalMs = (dualsense.transport === 'usb' || dualsense.controls.framesPerPacket === 1) ? 10.67 : 21.33;
   let maxVal = -Infinity;
   for (let i = 0; i < history.length; i++) {
     const val = history[i];
@@ -4356,7 +5423,13 @@ function drawFilterResponse() {
 
 const CAPTURE_METER_SLICES = 28;
 const CAPTURE_METER_STEP_MS = 32;
+const CAPTURE_LUFS_BLOCKS = 3; // 3 x 32 ms = ~96 ms K-weighted LUFS window (snappy enough for beat ripples)
 const captureMeterHistory = new Float32Array(CAPTURE_METER_SLICES);
+const captureLufsBlocks = new Float32Array(CAPTURE_LUFS_BLOCKS);
+let captureLufsBlockPos = 0;
+let captureLufsLastBlockMs = 0;
+let captureLufsAccumSum = 0;
+let captureLufsAccumCount = 0;
 let captureMeterLastShiftMs = 0;
 let captureMeterPendingPeak = 0;
 let captureMeterLiveLevel = 0;
@@ -5332,6 +6405,11 @@ function stepCaptureBallPhysics(nowMs) {
 
 function resetCaptureMeter() {
   captureMeterHistory.fill(0);
+  captureLufsBlocks.fill(0);
+  captureLufsBlockPos = 0;
+  captureLufsLastBlockMs = 0;
+  captureLufsAccumSum = 0;
+  captureLufsAccumCount = 0;
   captureMeterLastShiftMs = 0;
   captureMeterPendingPeak = 0;
   captureMeterLiveLevel = 0;
@@ -5354,15 +6432,52 @@ function resetCaptureMeter() {
   }
 }
 
-function recordCaptureInputChunk(samples) {
-  if (!samples || samples.length === 0) return;
-  let sumSq = 0;
-  for (let i = 0; i < samples.length; i++) {
-    const s = samples[i];
-    sumSq += s * s;
+function recordCaptureInputChunk(samplesL, samplesR, nowMs = performance.now()) {
+  if (!samplesL || samplesL.length === 0) return;
+  let sumSqL = 0;
+  let sumSqR = 0;
+  const len = samplesL.length;
+  const hasR = Boolean(samplesR && samplesR.length === len);
+  for (let i = 0; i < len; i++) {
+    const sl = samplesL[i];
+    sumSqL += sl * sl;
+    const sr = hasR ? samplesR[i] : sl;
+    sumSqR += sr * sr;
   }
-  const rms = Math.sqrt(sumSq / samples.length);
-  const level = rms <= 1e-5 ? 0 : Math.max(0, Math.min(1, (20 * Math.log10(rms) + 52) / 48));
+  // ITU-R BS.1770-4 stereo sum of K-weighted channel mean-squares (G_L = G_R = 1.0)
+  const meanSq = (sumSqL + sumSqR) / len;
+  captureLufsAccumSum += meanSq;
+  captureLufsAccumCount++;
+
+  if (captureLufsLastBlockMs === 0) {
+    captureLufsLastBlockMs = nowMs;
+    captureLufsBlocks[captureLufsBlockPos] = meanSq;
+    captureLufsBlockPos = (captureLufsBlockPos + 1) % CAPTURE_LUFS_BLOCKS;
+    captureLufsAccumSum = 0;
+    captureLufsAccumCount = 0;
+  } else {
+    const elapsed = nowMs - captureLufsLastBlockMs;
+    if (elapsed >= CAPTURE_METER_STEP_MS) {
+      const blockAvg = captureLufsAccumSum / Math.max(1, captureLufsAccumCount);
+      const steps = Math.min(CAPTURE_LUFS_BLOCKS, Math.floor(elapsed / CAPTURE_METER_STEP_MS));
+      captureLufsLastBlockMs += Math.floor(elapsed / CAPTURE_METER_STEP_MS) * CAPTURE_METER_STEP_MS;
+      for (let s = 0; s < steps; s++) {
+        captureLufsBlocks[captureLufsBlockPos] = s === steps - 1 ? blockAvg : blockAvg * 0.5;
+        captureLufsBlockPos = (captureLufsBlockPos + 1) % CAPTURE_LUFS_BLOCKS;
+      }
+      captureLufsAccumSum = 0;
+      captureLufsAccumCount = 0;
+    }
+  }
+
+  let ringSum = 0;
+  for (let i = 0; i < CAPTURE_LUFS_BLOCKS; i++) ringSum += captureLufsBlocks[i];
+  const momMeanSq = ringSum / CAPTURE_LUFS_BLOCKS;
+  const momentaryLufs = momMeanSq > 1e-10 ? Math.max(-70, -0.691 + 10 * Math.log10(momMeanSq)) : -70;
+  // Map -44 .. -2 LUFS with a quadratic curve so typical -18..-6 LUFS music spans ~0.38..0.82
+  // instead of pinning near 1.0, leaving headroom for loud hits and crisp ripples.
+  const norm = Math.max(0, Math.min(1, (momentaryLufs + 44) / 42));
+  const level = norm * norm;
   captureMeterLiveLevel = level;
   if (level > captureMeterPendingPeak) {
     captureMeterPendingPeak = level;
@@ -5386,8 +6501,15 @@ function drawCaptureMeter(nowMs = performance.now()) {
 
   if (isAudioStreaming && captureAnalyserNode && captureTimeData) {
     captureAnalyserNode.getFloatTimeDomainData(captureTimeData);
-    recordCaptureInputChunk(captureTimeData);
+    if (captureAnalyserNodeR && captureTimeDataR) {
+      captureAnalyserNodeR.getFloatTimeDomainData(captureTimeDataR);
+    }
+    recordCaptureInputChunk(captureTimeData, captureTimeDataR, nowMs);
   } else {
+    captureLufsBlocks.fill(0);
+    captureLufsLastBlockMs = 0;
+    captureLufsAccumSum = 0;
+    captureLufsAccumCount = 0;
     captureMeterLiveLevel = 0;
     captureMeterPendingPeak = 0;
   }
@@ -5609,6 +6731,9 @@ function startVisualizerLoop() {
           perfHud.measure('waterfall.render', () => {
             waterfallVisualizer.render(audioContext.currentTime, currentEnergy);
           });
+        }
+        if (isAudioStreaming && isCapturing && dualsense.transport === 'usb') {
+          stepUsbFeedbackGuard(nowMs);
         }
         if (isAudioCardVisible && !isLightsExpanded) {
           if (dualsense.controls.isHapticsEnabled) {
@@ -6088,7 +7213,12 @@ function initWaterfallAndPitch() {
 
   if (toggleFftCb) {
     toggleFftCb.addEventListener('change', (e) => {
-      if (waterfallVisualizer) waterfallVisualizer.showFft = e.target.checked;
+      if (waterfallVisualizer) {
+        waterfallVisualizer.showFft = e.target.checked;
+        if (!isMasterGraphActive) {
+          waterfallVisualizer.render(audioContext ? audioContext.currentTime : 0, 0);
+        }
+      }
       saveSettings();
     });
   }
@@ -6200,6 +7330,12 @@ function initWaterfallAndPitch() {
 // --- System Audio Capture ---
 async function stopCaptureSystemAudio() {
   isCapturing = false;
+  isCapturePausedForFeedback = false;
+  suppressCapturedAudioOutput = false;
+  capturedDisplaySurface = null;
+  if (captureAudioPassthroughGain) {
+    captureAudioPassthroughGain.gain.value = 1.0;
+  }
   if (window.activeMediaStream) {
     try {
       window.activeMediaStream.getTracks().forEach((track) => {
@@ -6242,6 +7378,7 @@ async function toggleCaptureSystemAudio() {
             noiseSuppression: false,
             autoGainControl: false,
             suppressLocalAudioPlayback: true,
+            channelCount: { ideal: 4 },
           },
         });
       } finally {
@@ -6263,6 +7400,23 @@ async function toggleCaptureSystemAudio() {
         return;
       }
 
+      // When USB DualSense is the OS default playback device and capturing Entire Screen,
+      // Windows already plays system audio to DualSense Ch 0-1, so mute captured audio passthrough
+      // on Ch 0-1 (keeping haptics on Ch 2-3 plus DullShark synths & UI clicks/boops on Ch 0-1).
+      const videoTrack = stream.getVideoTracks()[0];
+      const displaySurface = videoTrack && typeof videoTrack.getSettings === 'function'
+        ? videoTrack.getSettings().displaySurface
+        : null;
+      capturedDisplaySurface = displaySurface || null;
+      suppressCapturedAudioOutput = false;
+      if (dualsense.transport === 'usb' && displaySurface === 'monitor') {
+        const isDefault = await dualsense.isUsbSinkSystemDefault();
+        if (isDefault) {
+          suppressCapturedAudioOutput = true;
+          log('[Audio] USB DualSense is OS default output: muting captured audio passthrough on Ch 0-1 (haptics + synths/UI cues remain active).');
+        }
+      }
+
       window.activeMediaStream = stream;
       isCapturing = true;
 
@@ -6272,7 +7426,12 @@ async function toggleCaptureSystemAudio() {
         stopCaptureSystemAudio();
       };
 
-      log("[Audio] System audio stream captured successfully.");
+      const audioTrackSettings = typeof audioTracks[0].getSettings === 'function'
+        ? audioTracks[0].getSettings()
+        : null;
+      log(
+        `[Audio] System audio stream captured successfully (channels=${audioTrackSettings?.channelCount ?? 'unknown'}, rate=${audioTrackSettings?.sampleRate ?? 'unknown'}).`
+      );
       updateUiState();
 
       const started = await startAudioStream();
@@ -6400,12 +7559,38 @@ dualsense.addEventListener('connect', async (e) => {
   if (e.detail?.productName) {
     lastConnectedProductName = e.detail.productName;
   }
+  updateControllerIdBadge(e.detail);
   updateUiState();
   updateSpeakerMonitorGain();
   if (audioContext && audioContext.state === 'suspended') {
     try { await audioContext.resume(); } catch (err) {}
   }
-  if (isCapturing && !isAudioStreaming) {
+  if (isCapturing && window.activeMediaStream) {
+    const videoTrack = window.activeMediaStream.getVideoTracks()[0];
+    const displaySurface = videoTrack && typeof videoTrack.getSettings === 'function'
+      ? videoTrack.getSettings().displaySurface
+      : null;
+    if (dualsense.transport === 'usb' && displaySurface === 'monitor') {
+      suppressCapturedAudioOutput = await dualsense.isUsbSinkSystemDefault();
+    } else {
+      suppressCapturedAudioOutput = false;
+    }
+    if (captureAudioPassthroughGain) {
+      captureAudioPassthroughGain.gain.value = suppressCapturedAudioOutput ? 0.0 : 1.0;
+    }
+  }
+  const connectedTransport = e.detail?.transport || dualsense.transport;
+  const mismatchInfo = getTransportMismatchInfo(connectedTransport);
+  const feedbackPromptOpen = Boolean(feedbackWarningDialog && !feedbackWarningDialog.hidden);
+
+  if (isCapturePausedForFeedback && connectedTransport === 'bluetooth') {
+    // User switched to Bluetooth while holding their capture — resume automatically!
+    isCapturePausedForFeedback = false;
+    hideFeedbackWarningDialog();
+    hideTransportWarningDialog();
+  }
+
+  if (isCapturing && !isAudioStreaming && !isCapturePausedForFeedback) {
     const hasLiveAudio = Boolean(
       window.activeMediaStream &&
       window.activeMediaStream.getAudioTracks().some((t) => t.readyState === 'live')
@@ -6423,11 +7608,29 @@ dualsense.addEventListener('connect', async (e) => {
     lastSentLights = null;
     applyDualSenseLights(lastEnergySample, { forceSend: true, immediateIdle: true });
   }
+  if (mismatchInfo) {
+    if (feedbackPromptOpen) {
+      // Stay on the feedback prompt if the user accidentally re-picked USB while trying to switch
+      if (feedbackSameDeviceNote) feedbackSameDeviceNote.hidden = false;
+    } else {
+      // Keep previously tried WebHID permissions intact while the warning is shown so the user
+      // can see which entry is already "Paired" if they go back to pick the other DualSense.
+      showTransportWarningDialog(mismatchInfo);
+    }
+  } else {
+    hideTransportWarningDialog();
+    hideFeedbackWarningDialog();
+    // Connection initialized cleanly on the recommended transport — revoke any leftover permissions.
+    dualsense.forgetOtherDevices();
+  }
   notifyBackgroundConnection(true, e.detail?.productName);
 });
 
 dualsense.addEventListener('disconnect', (e) => {
   const isManual = Boolean(e.detail?.manual);
+  // Keep transport & feedback prompts open even when the device is unplugged,
+  // since unplugging USB (or turning off BT) helps ensure the user picks the right device.
+  syncTransportWarningButtons();
   stopIdleLightsPulse();
   lastSentLights = null;
   if (beatBlinkOffTimer !== null) {
@@ -6435,6 +7638,8 @@ dualsense.addEventListener('disconnect', (e) => {
     beatBlinkOffTimer = null;
   }
   isCreateHeld = false;
+  releaseAllBandBrosNotes({ resetModifiers: true });
+  resetUsbFeedbackGuard({ unmute: true });
   captureBallPhysics.lastFeedMs = 0;
   captureBallPhysics.lastStickMs = 0;
   resetCaptureBallTouchState();
@@ -6453,18 +7658,60 @@ dualsense.addEventListener('disconnect', (e) => {
     notifyBackgroundConnection(false, lastConnectedProductName);
   }
   updateSpeakerMonitorGain();
+  updateControllerIdBadge(null);
   updateUiState();
 });
 
 dualsense.addEventListener('keydown', (e) => {
   const key = e.detail?.key;
   if (!key) return;
-  if (key === 'buttonCreate') {
-    isCreateHeld = true;
-    return;
-  }
   if (key === 'buttonMute') {
     toggleControllerMute();
+    return;
+  }
+  if (key === 'buttonOptions') {
+    if (!isGamepadActiveForPage()) return;
+    toggleBandBrosMode();
+    return;
+  }
+  if (isBandBrosMode) {
+    if (!isGamepadActiveForPage()) return;
+    if (key === 'buttonL1') {
+      stepBandBrosOctave(-1);
+      return;
+    }
+    if (key === 'buttonR1') {
+      stepBandBrosOctave(1);
+      return;
+    }
+    if (key in bandBrosModifiers) {
+      bandBrosModifiers[key] = true;
+      updateBandBrosPianoGuide();
+      return;
+    }
+    const spec = BAND_BROS_BUTTON_BY_KEY[key];
+    if (spec) {
+      const midi = getBandBrosBaseMidi() + spec.offset + getBandBrosAccidentalShift();
+      if (midi < 21 || midi > 108) return;
+      const prevMidi = bandBrosHeldNotes.get(key);
+      if (prevMidi !== undefined && prevMidi !== midi) {
+        let heldElsewhere = activePianoMidi === prevMidi;
+        for (const [k, m] of bandBrosHeldNotes) {
+          if (k !== key && m === prevMidi) {
+            heldElsewhere = true;
+            break;
+          }
+        }
+        if (!heldElsewhere) pianoSynth.noteOff(prevMidi);
+      }
+      bandBrosHeldNotes.set(key, midi);
+      pianoSynth.noteOn(midi, 0.88);
+      syncBandBrosPressedHighlights();
+    }
+    return;
+  }
+  if (key === 'buttonCreate') {
+    isCreateHeld = true;
     return;
   }
   if (!(key in OOT_3D_OCARINA_BUTTONS)) return;
@@ -6488,11 +7735,34 @@ dualsense.addEventListener('keydown', (e) => {
 
 dualsense.addEventListener('keyup', (e) => {
   const key = e.detail?.key;
+  if (!key) return;
+  if (key in bandBrosModifiers && bandBrosModifiers[key]) {
+    bandBrosModifiers[key] = false;
+    if (isBandBrosMode) {
+      updateBandBrosPianoGuide();
+    }
+  }
+  if (bandBrosHeldNotes.has(key)) {
+    const midi = bandBrosHeldNotes.get(key);
+    bandBrosHeldNotes.delete(key);
+    let stillHeld = activePianoMidi === midi;
+    for (const m of bandBrosHeldNotes.values()) {
+      if (m === midi) {
+        stillHeld = true;
+        break;
+      }
+    }
+    if (!stillHeld && midi !== undefined) {
+      pianoSynth.noteOff(midi);
+    }
+    syncBandBrosPressedHighlights();
+  }
+  if (isBandBrosMode) return;
   if (key === 'buttonCreate') {
     isCreateHeld = false;
     return;
   }
-  if (!key || !(key in OOT_3D_OCARINA_BUTTONS)) return;
+  if (!(key in OOT_3D_OCARINA_BUTTONS)) return;
   ocarinaSynth.releaseNote(key);
 });
 
@@ -6512,6 +7782,7 @@ window.addEventListener('blur', () => {
   lightsHighwayCamera.steerX = 0;
   lightsHighwayCamera.steerY = 0;
   ocarinaSynth.stopAll();
+  releaseAllBandBrosNotes({ resetModifiers: true });
   resetDrumTriggerState();
 });
 window.addEventListener('focus', () => {
@@ -6527,6 +7798,7 @@ document.addEventListener('visibilitychange', () => {
     lightsHighwayCamera.steerX = 0;
     lightsHighwayCamera.steerY = 0;
     ocarinaSynth.stopAll();
+    releaseAllBandBrosNotes({ resetModifiers: true });
     resetDrumTriggerState();
   } else {
     isWindowBlurred = !document.hasFocus();
@@ -7467,6 +8739,8 @@ function setLightsExpanded(expanded) {
     drawLightsLaneDisplay(performance.now());
   }
   syncScrollSpectrumHeight();
+  simulatedCursor.refreshHover();
+  requestAnimationFrame(() => simulatedCursor.refreshHover());
 }
 
 function initTriControlObservers() {
@@ -7513,8 +8787,21 @@ dualsense.addEventListener('headset', (e) => {
 dualsense.addEventListener('input', (e) => {
   perfHud.measure('dualsense.input', () => {
     const { motion, motionBatch, axes, buttons, touches, plugged, feedback } = e.detail;
-    simulatedCursor.updateInput({ axes, buttons, touches });
-    updateDrumTriggers(axes);
+    if (isBandBrosMode) {
+      // Keep touchpad/thumbstick pointer & clicks working while suppressing D-pad/face UI navigation and drum triggers
+      simulatedCursor.updateInput({
+        axes,
+        buttons: {
+          buttonPad: Boolean(buttons?.buttonPad),
+          buttonL3: Boolean(buttons?.buttonL3),
+          buttonR3: Boolean(buttons?.buttonR3),
+        },
+        touches,
+      });
+    } else {
+      simulatedCursor.updateInput({ axes, buttons, touches });
+      updateDrumTriggers(axes);
+    }
     feedCaptureBallTouches(touches);
     feedCaptureBallSticks(axes);
     feedCaptureBallMotion(motion, motionBatch);
@@ -7533,13 +8820,15 @@ dualsense.addEventListener('input', (e) => {
 dualsense.addEventListener('metrics', (e) => {
   perfHud.measure('dualsense.metrics', () => {
     const { deltas, energy } = e.detail;
-    deltas.forEach((d) => intervalHistory.push(d));
-    while (intervalHistory.length > 500) intervalHistory.shift();
     energy.forEach((d) => intensityHistory.push(d));
     while (intensityHistory.length > 500) intensityHistory.shift();
-    perfHud.measure('jitter.draw', () => {
-      drawJitterChart();
-    });
+    if (dualsense.transport !== 'usb') {
+      deltas.forEach((d) => intervalHistory.push(d));
+      while (intervalHistory.length > 500) intervalHistory.shift();
+      perfHud.measure('jitter.draw', () => {
+        drawJitterChart();
+      });
+    }
 
     if (demoControls.isLightsEnabled) {
       const enteredSilentIdle = deltas.length > 0 && deltas[deltas.length - 1] === null;

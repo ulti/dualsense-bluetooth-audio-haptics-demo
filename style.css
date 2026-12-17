@@ -30,16 +30,60 @@ body {
   justify-content: center;
 }
 
+.top-left-controls {
+  position: absolute;
+  top: 14px;
+  left: 18px;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  pointer-events: none;
+}
+
+.controller-id-badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 76px;
+  height: 36px;
+  flex-shrink: 0;
+  cursor: default;
+  pointer-events: auto;
+  filter: drop-shadow(0 2px 8px rgba(0, 0, 0, 0.35));
+}
+
+.controller-id-badge[hidden] {
+  display: none;
+}
+
+.controller-id-svg {
+  display: block;
+  width: 76px;
+  height: 36px;
+  overflow: visible;
+}
+
+.controller-id-shell {
+  fill: rgba(14, 17, 30, 0.86);
+  stroke: rgba(71, 80, 126, 0.72);
+  stroke-width: 1;
+  transition: stroke 0.18s ease;
+}
+
+:root:not(.ds-gamepad-active) .controller-id-badge:hover .controller-id-shell,
+.controller-id-badge.ds-passive-hover .controller-id-shell {
+  stroke: rgba(129, 150, 255, 0.92);
+}
+
 .jitter-pill {
   --hex-h: 36px;
   --hex-cap: calc(var(--hex-h) * 0.288675);
   --hex-d: calc(var(--hex-h) * 0.25);
   --hex-bw: 1px;
   --hex-border: rgba(71, 80, 126, 0.72);
-  position: absolute;
-  top: 14px;
-  left: 18px;
-  z-index: 20;
+  position: relative;
   height: var(--hex-h);
   min-width: 42px;
   padding: 0 2px;
@@ -2011,6 +2055,84 @@ select, input[type="number"] {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
+}
+
+.warning-dialog {
+  max-width: 472px;
+  border-color: rgba(245, 158, 11, 0.72);
+}
+
+.feedback-dialog {
+  max-width: 500px;
+}
+
+.warning-badge {
+  --hex-h: 24px;
+  --hex-cap: calc(var(--hex-h) * 0.288675);
+  --hex-d: calc(var(--hex-h) * 0.25);
+  --hex-bw: 1px;
+  --hex-border: rgba(245, 158, 11, 0.68);
+  display: inline-flex;
+  align-items: center;
+  height: var(--hex-h);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0 12px;
+  border-radius: 0;
+  border: none;
+  background-color: rgba(245, 158, 11, 0.16);
+  background-image:
+    linear-gradient(180deg, var(--hex-border) 0 var(--hex-bw), transparent calc(var(--hex-bw) + 0.3px)),
+    linear-gradient(0deg, var(--hex-border) 0 var(--hex-bw), transparent calc(var(--hex-bw) + 0.3px)),
+    linear-gradient(120deg, var(--hex-border) 0 calc(var(--hex-d) + var(--hex-bw)), transparent calc(var(--hex-d) + var(--hex-bw) + 0.3px)),
+    linear-gradient(60deg, var(--hex-border) 0 calc(var(--hex-d) + var(--hex-bw)), transparent calc(var(--hex-d) + var(--hex-bw) + 0.3px)),
+    linear-gradient(240deg, var(--hex-border) 0 calc(var(--hex-d) + var(--hex-bw)), transparent calc(var(--hex-d) + var(--hex-bw) + 0.3px)),
+    linear-gradient(300deg, var(--hex-border) 0 calc(var(--hex-d) + var(--hex-bw)), transparent calc(var(--hex-d) + var(--hex-bw) + 0.3px));
+  clip-path: polygon(
+    var(--hex-cap) 0,
+    calc(100% - var(--hex-cap)) 0,
+    100% 50%,
+    calc(100% - var(--hex-cap)) 100%,
+    var(--hex-cap) 100%,
+    0 50%
+  );
+  color: #fcd34d;
+  white-space: nowrap;
+}
+
+.warning-illustration {
+  margin: 12px 0;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.warning-illustration svg {
+  display: block;
+}
+
+.warning-dialog-actions {
+  flex-wrap: wrap;
+}
+
+.btn-warning-primary {
+  background: linear-gradient(135deg, #d97706, #f59e0b);
+  color: #0b0e17;
+  font-weight: 700;
+  border-color: rgba(251, 191, 36, 0.8);
+}
+
+.btn-warning-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.btn-subtle {
+  margin-right: auto;
+  opacity: 0.82;
+}
+
+.btn-subtle:hover:not(:disabled) {
+  opacity: 1;
 }
 
 .pulse {

@@ -1,19 +1,19 @@
 /**
- * @fileoverview Pure DualSense Bluetooth WebHID protocol definitions and packet codecs.
+ * @fileoverview Pure DualSense Bluetooth & USB WebHID protocol definitions and packet codecs.
  * Zero DOM, WebAudio, or Worker dependencies.
  *
  * Handles:
- * - Sony DualSense Bluetooth constants, device matching, and CRC32 calculation
- * - 0x31 input report parsing:
+ * - Sony DualSense Bluetooth & USB constants, device matching, and CRC32 calculation
+ * - 0x31 (Bluetooth) & 0x01 (USB) input report parsing:
  *   - Buttons, D-pad, analog sticks, and triggers
  *   - 6-axis IMU motion (gyroscope & accelerometer)
  *   - 2-point touchpad
  *   - Battery/charging power state
  *   - USB & headset/mic plugged state
- * - 0x32 state & 0x39 audio + HD haptics report serialization:
+ * - 0x32 (BT) / 0x02 (USB) state & 0x36/0x39 (BT) audio + HD haptics report serialization:
  *   - Speaker/headset volume and output path routing
  *   - RGB lightbar, player indicator LEDs, and mute LED
- *   - HD haptic waveform blocks and Opus audio framing
+ *   - HD haptic waveform blocks and Opus audio framing (Bluetooth)
  */
 
 export const VENDOR_SONY = 0x054C;
@@ -22,6 +22,10 @@ export const INPUT_REPORT_ID = 0x31;
 export const STATE_REPORT_ID = 0x32;
 export const SINGLE_AUDIO_REPORT_ID = 0x36;
 export const AUDIO_REPORT_ID = 0x39;
+export const USB_INPUT_REPORT_ID = 0x01;
+export const USB_OUTPUT_REPORT_ID = 0x02;
+export const USB_OUTPUT_PAYLOAD_MIN_LENGTH = 47;
+export const PAIRING_INFO_REPORT_ID = 0x09;
 
 export const SAMPLE_RATE = 48000;
 export const CHANNELS = 2;
@@ -35,13 +39,71 @@ export const STATE_REPORT_LENGTH = 142;
 export const AUDIO_INTERVAL_MS = 21.333333;
 
 export function isDualSenseBluetooth(device) {
-  return (
+  return Boolean(
+    device &&
     device.vendorId === VENDOR_SONY &&
     device.productId === PRODUCT_SONY_DUALSENSE &&
+    device.collections &&
     device.collections.length === 1 &&
     device.collections[0].outputReports.some((r) => r.reportId == STATE_REPORT_ID) &&
     device.collections[0].outputReports.some((r) => r.reportId == AUDIO_REPORT_ID)
   );
+}
+
+export function isDualSenseUsb(device) {
+  if (
+    !device ||
+    device.vendorId !== VENDOR_SONY ||
+    device.productId !== PRODUCT_SONY_DUALSENSE ||
+    !device.collections ||
+    isDualSenseBluetooth(device)
+  ) {
+    return false;
+  }
+  return device.collections.some(
+    (c) =>
+      c.inputReports?.some((r) => r.reportId == USB_INPUT_REPORT_ID) &&
+      c.outputReports?.some((r) => r.reportId == USB_OUTPUT_REPORT_ID)
+  );
+}
+
+/**
+ * Determine the transport type of a WebHID DualSense device.
+ * @param {HIDDevice | null | undefined} device
+ * @returns {'bluetooth' | 'usb' | null}
+ */
+export function getDualSenseTransport(device) {
+  if (isDualSenseBluetooth(device)) return 'bluetooth';
+  if (isDualSenseUsb(device)) return 'usb';
+  return null;
+}
+
+export function isDualSenseDevice(device) {
+  return getDualSenseTransport(device) !== null;
+}
+
+/**
+ * Read the declared byte length of USB output report 0x02 payload from the WebHID descriptor.
+ * Falls back to 47 bytes (standard DualSense USB common output payload).
+ * @param {HIDDevice | null | undefined} device
+ * @returns {number}
+ */
+export function getUsbOutputReportPayloadLength(device) {
+  if (!device || !device.collections) return USB_OUTPUT_PAYLOAD_MIN_LENGTH;
+  for (const col of device.collections) {
+    const out = col.outputReports?.find((r) => r.reportId == USB_OUTPUT_REPORT_ID);
+    if (out && Array.isArray(out.items) && out.items.length > 0) {
+      let totalBits = 0;
+      for (const item of out.items) {
+        totalBits += (item.reportSize || 0) * (item.reportCount || 0);
+      }
+      const bytes = Math.ceil(totalBits / 8);
+      if (bytes >= USB_OUTPUT_PAYLOAD_MIN_LENGTH && bytes <= 128) {
+        return bytes;
+      }
+    }
+  }
+  return USB_OUTPUT_PAYLOAD_MIN_LENGTH;
 }
 
 // --- Sony DualSense CRC32 ---
@@ -148,6 +210,36 @@ export function parseCalibrationReport(data) {
   };
 }
 
+/**
+ * Parse DualSense pairing info feature report 0x09 (`DS_FEATURE_REPORT_PAIRING_INFO`)
+ * to extract the controller's unique 6-byte Bluetooth MAC address.
+ * Bytes are stored little-endian in the report and returned in canonical big-endian order.
+ * @param {DataView} data
+ * @returns {{ bytes: number[], mac: string } | null}
+ */
+export function parseMacAddressReport(data) {
+  if (!data || data.byteLength < 6) return null;
+  const hasReportId = data.byteLength >= 20 && data.getUint8(0) === PAIRING_INFO_REPORT_ID;
+  const base = hasReportId ? 1 : 0;
+  if (data.byteLength < base + 6) return null;
+
+  // DualSense stores Bluetooth BD_ADDR little-endian at base..base+5 (same as Linux hid-playstation %pMR)
+  const bytes = [
+    data.getUint8(base + 5),
+    data.getUint8(base + 4),
+    data.getUint8(base + 3),
+    data.getUint8(base + 2),
+    data.getUint8(base + 1),
+    data.getUint8(base + 0),
+  ];
+  const allZero = bytes.every((b) => b === 0x00);
+  const allFf = bytes.every((b) => b === 0xFF);
+  if (allZero || allFf) return null;
+
+  const mac = bytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join(':');
+  return { bytes, mac };
+}
+
 function parseTouchPoint(data, offset) {
   const contact = data.getUint8(offset);
   const active = (contact & 0x80) === 0;
@@ -161,33 +253,45 @@ function parseTouchPoint(data, offset) {
 }
 
 /**
- * Parse a DualSense Bluetooth 0x31 input report DataView.
+ * Parse a DualSense Bluetooth 0x31 or USB 0x01 input report DataView.
+ * Over USB (report 0x01), the payload starts immediately at leftStickX (base = 0);
+ * over Bluetooth (report 0x31), a 1-byte seq_tag precedes it (base = 1).
  * @param {DataView} data
  * @param {ReturnType<typeof parseCalibrationReport>} [calibration=null]
+ * @param {'bluetooth' | 'usb'} [transport='bluetooth']
  */
-export function parseInputReport(data, calibration = null) {
-  if (!data || data.byteLength < 55) return null;
+export function parseInputReport(data, calibration = null, transport = 'bluetooth') {
+  const isUsb = transport === 'usb';
+  const base = isUsb ? 0 : 1;
+  if (!data || data.byteLength < base + 54) return null;
 
-  const byte0 = data.getUint8(0);
-  const hasHid = (byte0 >> 0) & 0x01;
-  const hasMic = (byte0 >> 1) & 0x01;
-  const seqNo = (byte0 >> 4) & 0x0F;
+  let hasHid = 1;
+  let hasMic = 0;
+  let seqNo = 0;
+  if (!isUsb) {
+    const byte0 = data.getUint8(0);
+    hasHid = (byte0 >> 0) & 0x01;
+    hasMic = (byte0 >> 1) & 0x01;
+    seqNo = (byte0 >> 4) & 0x0F;
+  } else {
+    seqNo = data.getUint8(6);
+  }
 
-  const leftStickX = data.getUint8(1);
-  const leftStickY = data.getUint8(2);
-  const rightStickX = data.getUint8(3);
-  const rightStickY = data.getUint8(4);
-  const triggerLeft = data.getUint8(5);
-  const triggerRight = data.getUint8(6);
+  const leftStickX = data.getUint8(base + 0);
+  const leftStickY = data.getUint8(base + 1);
+  const rightStickX = data.getUint8(base + 2);
+  const rightStickY = data.getUint8(base + 3);
+  const triggerLeft = data.getUint8(base + 4);
+  const triggerRight = data.getUint8(base + 5);
 
-  const byte8 = data.getUint8(8);
+  const byte8 = data.getUint8(base + 7);
   const dpad = (byte8 >> 0) & 0x0F;
   const buttonSquare = (byte8 >> 4) & 0x01;
   const buttonCross = (byte8 >> 5) & 0x01;
   const buttonCircle = (byte8 >> 6) & 0x01;
   const buttonTriangle = (byte8 >> 7) & 0x01;
 
-  const byte9 = data.getUint8(9);
+  const byte9 = data.getUint8(base + 8);
   const buttonL1 = (byte9 >> 0) & 0x01;
   const buttonR1 = (byte9 >> 1) & 0x01;
   const buttonL2 = (byte9 >> 2) & 0x01;
@@ -197,7 +301,7 @@ export function parseInputReport(data, calibration = null) {
   const buttonL3 = (byte9 >> 6) & 0x01;
   const buttonR3 = (byte9 >> 7) & 0x01;
 
-  const byte10 = data.getUint8(10);
+  const byte10 = data.getUint8(base + 9);
   const buttonHome = (byte10 >> 0) & 0x01;
   const buttonPad = (byte10 >> 1) & 0x01;
   const buttonMute = (byte10 >> 2) & 0x01;
@@ -206,13 +310,13 @@ export function parseInputReport(data, calibration = null) {
   const buttonLeftPaddle = (byte10 >> 6) & 0x01;
   const buttonRightPaddle = (byte10 >> 7) & 0x01;
 
-  const rawGyroX = data.getInt16(16, true);
-  const rawGyroY = data.getInt16(18, true);
-  const rawGyroZ = data.getInt16(20, true);
-  const rawAccelX = data.getInt16(22, true);
-  const rawAccelY = data.getInt16(24, true);
-  const rawAccelZ = data.getInt16(26, true);
-  const sensorTimestamp = data.getUint32(28, true);
+  const rawGyroX = data.getInt16(base + 15, true);
+  const rawGyroY = data.getInt16(base + 17, true);
+  const rawGyroZ = data.getInt16(base + 19, true);
+  const rawAccelX = data.getInt16(base + 21, true);
+  const rawAccelY = data.getInt16(base + 23, true);
+  const rawAccelZ = data.getInt16(base + 25, true);
+  const sensorTimestamp = data.getUint32(base + 27, true);
 
   const gxCal = calibration ? calibration.gyro.x : null;
   const gyCal = calibration ? calibration.gyro.y : null;
@@ -258,17 +362,17 @@ export function parseInputReport(data, calibration = null) {
     },
   };
 
-  const byte53 = data.getUint8(53);
+  const byte53 = data.getUint8(base + 52);
   const powerPercent = (byte53 >> 0) & 0x0F;
   const powerState = (byte53 >> 4) & 0x0F;
 
-  const byte54 = data.getUint8(54);
+  const byte54 = data.getUint8(base + 53);
   const pluggedHeadphones = (byte54 >> 0) & 0x01;
   const pluggedMic = (byte54 >> 1) & 0x01;
   const micMuted = (byte54 >> 2) & 0x01;
-  const pluggedUsbData = (byte54 >> 3) & 0x01;
-  const pluggedUsbPower = (byte54 >> 4) & 0x01;
-  const usbPowerOnBt = pluggedUsbPower;
+  const pluggedUsbData = isUsb ? 1 : ((byte54 >> 3) & 0x01);
+  const pluggedUsbPower = isUsb ? 1 : ((byte54 >> 4) & 0x01);
+  const usbPowerOnBt = isUsb ? 0 : pluggedUsbPower;
 
   const dpadUp = dpad == 0 || dpad == 1 || dpad == 7;
   const dpadRight = dpad == 1 || dpad == 2 || dpad == 3;
@@ -295,7 +399,7 @@ export function parseInputReport(data, calibration = null) {
       buttonLeftFunction, buttonRightFunction,
       buttonLeftPaddle, buttonRightPaddle,
     },
-    touches: [parseTouchPoint(data, 33), parseTouchPoint(data, 37)],
+    touches: [parseTouchPoint(data, base + 32), parseTouchPoint(data, base + 36)],
     motion,
     power: {
       powerState,
@@ -307,14 +411,14 @@ export function parseInputReport(data, calibration = null) {
       abnormalVoltage: powerState == 10,
       abnormalTemperature: powerState == 11,
       error: powerState == 15,
-      plugged: Boolean(pluggedUsbPower || pluggedUsbData),
+      plugged: Boolean(isUsb || pluggedUsbPower || pluggedUsbData),
     },
     plugged: {
       pluggedHeadphones,
       pluggedMic,
       pluggedUsbData,
       pluggedUsbPower,
-      usb: Boolean(pluggedUsbPower || pluggedUsbData || usbPowerOnBt || powerState === 1 || powerState === 2),
+      usb: Boolean(isUsb || pluggedUsbPower || pluggedUsbData || usbPowerOnBt || powerState === 1 || powerState === 2),
       headset: Boolean(pluggedHeadphones || pluggedMic),
     },
     mic: { hasMic, micMuted },
@@ -323,23 +427,49 @@ export function parseInputReport(data, calibration = null) {
 
 export function writeStatePayload(report, state, {
   volume = 80,
+  isSoundEnabled = true,
   target = 'speaker',
+  transport = 'bluetooth',
   rgb = [0, 0, 0],
   playerLights = [0, 0, 0, 0, 0],
   muteLight = 0,
   playerLightFade = 1,
+  lightbarReset = false,
 } = {}) {
+  const isUsb = transport === 'usb';
+  // valid_flag0 = 0xF0 enables headphone vol, speaker vol, mic vol, and audio control
+  // while leaving bits 0 & 1 (legacy rumble) cleared so USB audio ch 3/4 voice coils stay unlocked.
   report[state + 0] = 0xF0;
-  report[state + 1] = 0xB7;
-  report[state + 4] = volume & 0x7F;
-  report[state + 5] = volume & 0x7F;
+  // On USB, valid_flag1 = 0x97 enables mute LED (0x01), power save (0x02, byte 9 = 0x00 all unmuted),
+  // lightbar (0x04), player LEDs (0x10), and audio_control2 speaker preamp (0x80).
+  // During the one-shot lightbarReset handshake packet, clear 0x04 so LIGHT_OUT takes cleanly.
+  const baseFlag1 = isUsb ? 0x97 : 0xB7;
+  report[state + 1] = lightbarReset ? (baseFlag1 & ~0x04) : baseFlag1;
+  if (isUsb) {
+    // Use the controller's hardware headphone (0..0x7F) and speaker (0..0x64) volume registers
+    // so the volume slider scales BOTH WebAudio setSinkId output and OS-routed audio uniformly.
+    const clampedVol = isSoundEnabled ? Math.max(0, Math.min(100, volume | 0)) : 0;
+    report[state + 4] = Math.round((clampedVol / 100) * 0x7F) & 0x7F;
+    report[state + 5] = Math.round((clampedVol / 100) * 0x64) & 0x7F;
+  } else {
+    report[state + 4] = volume & 0x7F;
+    report[state + 5] = volume & 0x7F;
+  }
   report[state + 6] = 0x00;
-  report[state + 7] = target === 'headset' ? 0x20 : 0x00;
+  // On USB, audio_control bits [5:4] select the physical output path:
+  //   0x00 = stereo L/R to 3.5mm headphones (speaker muted)
+  //   0x30 = internal mono speaker active (headphones muted)
+  report[state + 7] = isUsb
+    ? (target === 'headset' ? 0x00 : 0x30)
+    : (target === 'headset' ? 0x20 : 0x00);
   report[state + 8] = muteLight ? 0x01 : 0x00;
-  report[state + 37] = 0x01;
-  report[state + 38] = 0x03;
-  report[state + 39] = 0x01;
-  report[state + 41] = 0x02;
+  report[state + 9] = 0x00;
+  report[state + 37] = isUsb ? 0x02 : 0x01; // speaker preamp gain (+6 dB on USB)
+  // Only set valid_flag2 bit 0x02 (LIGHTBAR_SETUP_CONTROL_ENABLE) + lightbar_setup = 0x02 (LIGHT_OUT)
+  // on the initial handshake reset packet; leaving it set on subsequent reports keeps the RGB lightbar off!
+  report[state + 38] = lightbarReset ? (isUsb ? 0x02 : 0x03) : (isUsb ? 0x00 : 0x01);
+  report[state + 39] = isUsb ? 0x00 : 0x01;
+  report[state + 41] = lightbarReset ? 0x02 : 0x00;
   report[state + 42] = 0x00;
   report[state + 43] =
     ((playerLights[0] ? 1 : 0) << 0) |
@@ -351,6 +481,14 @@ export function writeStatePayload(report, state, {
   report[state + 44] = Math.round(rgb[0] || 0) & 0xFF;
   report[state + 45] = Math.round(rgb[1] || 0) & 0xFF;
   report[state + 46] = Math.round(rgb[2] || 0) & 0xFF;
+}
+
+/**
+ * Populate a DualSense USB 0x02 output report payload buffer (excluding the leading 0x02 report ID).
+ */
+export function writeUsbStatePayload(payload, stateOptions = {}) {
+  payload.fill(0);
+  writeStatePayload(payload, 0, { ...stateOptions, transport: 'usb' });
 }
 
 /**

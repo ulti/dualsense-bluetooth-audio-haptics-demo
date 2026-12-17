@@ -7,18 +7,34 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body class="is-disconnected">
-  <div
-    id="jitter-pill"
-    class="jitter-pill"
-    data-hover-expand="true"
-    aria-label="Audio report interval jitter"
-    hidden
-  >
-    <span class="jitter-pill-label">Jitter</span>
-    <div class="jitter-pill-viewport">
-      <canvas id="jitter-canvas"></canvas>
+  <div class="top-left-controls">
+    <div
+      id="controller-id-badge"
+      class="controller-id-badge"
+      data-hover-expand="true"
+      role="img"
+      aria-label="Connected controller identity"
+      hidden
+    >
+      <svg id="controller-id-svg" class="controller-id-svg" viewBox="0 0 76 36" aria-hidden="true">
+        <polygon class="controller-id-shell" points="20.63,1 74.9,1 55.27,35 1,35" />
+        <g id="controller-id-tris"></g>
+      </svg>
     </div>
-    <span id="jitter-stats" class="jitter-value jitter-pill-stats">0.0ms</span>
+
+    <div
+      id="jitter-pill"
+      class="jitter-pill"
+      data-hover-expand="true"
+      aria-label="Audio report interval jitter"
+      hidden
+    >
+      <span class="jitter-pill-label">Jitter</span>
+      <div class="jitter-pill-viewport">
+        <canvas id="jitter-canvas"></canvas>
+      </div>
+      <span id="jitter-stats" class="jitter-value jitter-pill-stats">0.0ms</span>
+    </div>
   </div>
 
   <div class="top-right-controls">
@@ -175,14 +191,14 @@
           </button>
         </div>
 
-        <!-- Row 2: FFT | Beats | Notes | Frequency -->
+        <!-- Row 2: Spectrum | Beats | Notes | Frequency -->
         <div class="tile-carved spectrum-tile spectrum-tile--fft">
           <label class="spectrum-tile-btn" for="toggle-fft-cb">
             <input type="checkbox" id="toggle-fft-cb" class="sr-only" checked>
             <span class="spectrum-toggle-switch" aria-hidden="true"></span>
-            <span class="spectrum-toggle-label">FFT</span>
+            <span class="spectrum-toggle-label">Spectrum</span>
           </label>
-          <select id="fft-size-select" class="spectrum-select-pill" aria-label="FFT window size">
+          <select id="fft-size-select" class="spectrum-select-pill" aria-label="Spectrum window size">
             <option value="1024">1024 pts</option>
             <option value="2048">2048 pts</option>
             <option value="4096">4096 pts</option>
@@ -330,6 +346,104 @@
       <div class="model-dialog-actions">
         <button id="model-dialog-cancel-btn" type="button" class="btn btn-secondary">Cancel</button>
         <button id="model-dialog-confirm-btn" type="button" class="btn btn-haptic">Download &amp; Enable</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Transport compatibility warning (e.g. USB on Windows or Bluetooth on macOS) -->
+  <div id="transport-warning-dialog" class="model-backdrop" role="dialog" aria-modal="true" aria-labelledby="transport-warning-title" hidden>
+    <div class="model-dialog warning-dialog">
+      <div class="model-dialog-header">
+        <h2 id="transport-warning-title">Recommended Connection Mode</h2>
+        <span id="transport-warning-badge" class="warning-badge">USB · Windows</span>
+      </div>
+      <p id="transport-warning-desc" class="model-dialog-desc"></p>
+      <div class="warning-illustration" aria-hidden="true">
+        <svg viewBox="0 0 380 116" width="100%" role="img" focusable="false">
+          <rect x="1" y="1" width="378" height="114" rx="8" fill="#0d101c" stroke="#2e3554" stroke-width="1.2"/>
+          <text x="14" y="21" fill="#94a3b8" font-size="10" font-weight="600" font-family="Inter, system-ui, sans-serif">WebHID device picker — both entries share the same name</text>
+          <!-- Row 1: Already tried (Paired) -->
+          <rect x="14" y="31" width="352" height="32" rx="6" fill="rgba(245, 158, 11, 0.08)" stroke="rgba(245, 158, 11, 0.38)" stroke-width="1"/>
+          <text x="26" y="51" fill="#94a3b8" font-size="11.5" font-family="Inter, system-ui, sans-serif">DualSense Wireless Controller</text>
+          <rect x="218" y="39" width="46" height="16" rx="8" fill="rgba(245, 158, 11, 0.22)" stroke="rgba(245, 158, 11, 0.55)" stroke-width="0.9"/>
+          <text x="241" y="50.5" text-anchor="middle" fill="#fcd34d" font-size="9.5" font-weight="600" font-family="Inter, system-ui, sans-serif">Paired</text>
+          <text x="354" y="50.5" text-anchor="end" fill="#94a3b8" font-size="9.5" font-family="Inter, system-ui, sans-serif">already tried</text>
+          <!-- Row 2: Unpaired (Pick this one) -->
+          <rect x="14" y="70" width="352" height="34" rx="6" fill="rgba(52, 211, 153, 0.14)" stroke="rgba(52, 211, 153, 0.78)" stroke-width="1.4"/>
+          <text x="26" y="91" fill="#f8fafc" font-size="11.5" font-weight="600" font-family="Inter, system-ui, sans-serif">DualSense Wireless Controller</text>
+          <text x="354" y="91" text-anchor="end" fill="#6ee7b7" font-size="10.5" font-weight="600" font-family="Inter, system-ui, sans-serif">← Pick this one</text>
+        </svg>
+      </div>
+      <p id="transport-warning-tip" class="model-dialog-meta"></p>
+      <div id="transport-same-device-note" class="model-dialog-error" hidden>
+        You picked the same already-Paired device again. Click <strong>Choose Another Device</strong> and select the other <strong>DualSense Wireless Controller</strong> entry (without "Paired").
+      </div>
+      <div class="model-dialog-actions warning-dialog-actions">
+        <button id="transport-disconnect-btn" type="button" class="btn btn-secondary btn-subtle">Disconnect</button>
+        <button id="transport-continue-btn" type="button" class="btn btn-secondary">Continue Anyway</button>
+        <button id="transport-retry-btn" type="button" class="btn btn-warning-primary">Choose Another Device</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Feedback loop auto-pause explanation & visual guide -->
+  <div id="feedback-warning-dialog" class="model-backdrop" role="dialog" aria-modal="true" aria-labelledby="feedback-warning-title" hidden>
+    <div class="model-dialog warning-dialog feedback-dialog">
+      <div class="model-dialog-header">
+        <h2 id="feedback-warning-title">Capture Paused — Audio Feedback</h2>
+        <span class="warning-badge">Feedback Guard</span>
+      </div>
+      <p class="model-dialog-desc">
+        DullShark detected its own USB audio or haptic output looping back into the captured stream and paused audio routing automatically to prevent runaway rumble.
+      </p>
+      <div class="warning-illustration" aria-hidden="true">
+        <svg viewBox="0 0 420 148" width="100%" role="img" focusable="false">
+          <!-- Left card: Recommended Browser Tab capture -->
+          <rect x="1" y="1" width="202" height="146" rx="8" fill="#0d141a" stroke="rgba(52, 211, 153, 0.65)" stroke-width="1.3"/>
+          <text x="12" y="19" fill="#6ee7b7" font-size="10.5" font-weight="700" font-family="Inter, system-ui, sans-serif">✓ Do this: Share a Chrome Tab</text>
+          <!-- Mini share picker -->
+          <rect x="12" y="27" width="180" height="86" rx="6" fill="#13192b" stroke="#2c3654" stroke-width="1"/>
+          <!-- Picker tabs -->
+          <rect x="18" y="33" width="60" height="17" rx="4" fill="rgba(52, 211, 153, 0.22)" stroke="rgba(52, 211, 153, 0.7)" stroke-width="0.9"/>
+          <text x="48" y="44.5" text-anchor="middle" fill="#a7f3d0" font-size="8.5" font-weight="600" font-family="Inter, system-ui, sans-serif">Chrome Tab</text>
+          <text x="104" y="44.5" text-anchor="middle" fill="#64748b" font-size="8.5" font-family="Inter, system-ui, sans-serif">Window</text>
+          <text x="158" y="44.5" text-anchor="middle" fill="#64748b" font-size="8.5" font-family="Inter, system-ui, sans-serif">Entire Screen</text>
+          <!-- Selected tab row -->
+          <rect x="18" y="56" width="168" height="22" rx="4" fill="rgba(56, 189, 248, 0.16)" stroke="rgba(56, 189, 248, 0.5)" stroke-width="0.9"/>
+          <text x="26" y="70" fill="#e2e8f0" font-size="9" font-family="Inter, system-ui, sans-serif">♪ Music / Video Tab</text>
+          <!-- Share tab audio toggle -->
+          <rect x="18" y="86" width="168" height="20" rx="4" fill="rgba(52, 211, 153, 0.10)"/>
+          <text x="26" y="99" fill="#cbd5e1" font-size="8.8" font-family="Inter, system-ui, sans-serif">Also share tab audio</text>
+          <rect x="158" y="90" width="22" height="12" rx="6" fill="#10b981"/>
+          <circle cx="174" cy="96" r="4.5" fill="#ffffff"/>
+          <text x="102" y="133" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="Inter, system-ui, sans-serif">Isolates tab audio — zero loopback</text>
+
+          <!-- Right card: Avoid Entire Screen loopback -->
+          <rect x="217" y="1" width="202" height="146" rx="8" fill="#170f16" stroke="rgba(248, 113, 113, 0.5)" stroke-width="1.2"/>
+          <text x="228" y="19" fill="#fca5a5" font-size="10.5" font-weight="700" font-family="Inter, system-ui, sans-serif">✕ Avoid: Entire Screen Loop</text>
+          <!-- Loopback flow diagram -->
+          <rect x="228" y="27" width="180" height="86" rx="6" fill="#13192b" stroke="#2c3654" stroke-width="1"/>
+          <rect x="242" y="37" width="152" height="22" rx="5" fill="rgba(248, 113, 113, 0.14)" stroke="rgba(248, 113, 113, 0.55)" stroke-width="0.9"/>
+          <text x="318" y="51.5" text-anchor="middle" fill="#fecaca" font-size="9" font-weight="600" font-family="Inter, system-ui, sans-serif">System Audio (Entire Screen)</text>
+          <rect x="242" y="81" width="152" height="22" rx="5" fill="rgba(148, 163, 184, 0.12)" stroke="rgba(148, 163, 184, 0.45)" stroke-width="0.9"/>
+          <text x="318" y="95.5" text-anchor="middle" fill="#e2e8f0" font-size="9" font-weight="600" font-family="Inter, system-ui, sans-serif">DullShark USB Audio + Haptics</text>
+          <!-- Circular feedback arrows -->
+          <path d="M 272 59 L 272 79" stroke="#f87171" stroke-width="1.6" fill="none"/>
+          <polygon points="272,81 268,75 276,75" fill="#f87171"/>
+          <path d="M 364 81 L 364 61" stroke="#f87171" stroke-width="1.6" fill="none"/>
+          <polygon points="364,59 360,65 368,65" fill="#f87171"/>
+          <text x="318" y="73" text-anchor="middle" fill="#fca5a5" font-size="8.5" font-weight="700" font-family="Inter, system-ui, sans-serif">FEEDBACK LOOP</text>
+          <text x="318" y="133" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="Inter, system-ui, sans-serif">USB output gets re-captured</text>
+        </svg>
+      </div>
+      <p id="feedback-warning-tip" class="model-dialog-meta"></p>
+      <div id="feedback-same-device-note" class="model-dialog-error" hidden>
+        That's still a USB connection. You can unplug the USB cable right now (this prompt will stay open) and click <strong>Switch to Bluetooth</strong> again, or select the other <strong>DualSense Wireless Controller</strong> entry without "Paired".
+      </div>
+      <div class="model-dialog-actions warning-dialog-actions">
+        <button id="feedback-dismiss-btn" type="button" class="btn btn-secondary btn-subtle">Stop Capture</button>
+        <button id="feedback-retry-btn" type="button" class="btn btn-secondary">Pick Chrome Tab</button>
+        <button id="feedback-switch-bt-btn" type="button" class="btn btn-warning-primary" hidden>Switch to Bluetooth</button>
       </div>
     </div>
   </div>
